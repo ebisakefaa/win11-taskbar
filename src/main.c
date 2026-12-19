@@ -1,3 +1,4 @@
+#include <gio/gdesktopappinfo.h>
 #include <gtk/gtk.h>
 #include <gdk/gdkx.h>
 #include <gio/gio.h>
@@ -165,7 +166,25 @@ guess_desktop_id_for_window (WnckWindow *win)
   gchar *matched = NULL;
 
   GList *apps = g_app_info_get_all ();
+  /* Pass 1: exact StartupWMClass match (handles all current & future Chrome profiles) */
   for (GList *l = apps; l != NULL; l = l->next)
+    {
+      GAppInfo *info = G_APP_INFO (l->data);
+      if (!G_IS_DESKTOP_APP_INFO (info))
+        continue;
+      const gchar *wm = g_desktop_app_info_get_startup_wm_class (G_DESKTOP_APP_INFO (info));
+      if (wm == NULL || wm[0] == '\0')
+        continue;
+      if ((cls && g_ascii_strcasecmp (cls, wm) == 0) ||
+          (grp && g_ascii_strcasecmp (grp, wm) == 0))
+        {
+          matched = g_strdup (g_app_info_get_id (info));
+          break;
+        }
+    }
+
+  /* Pass 2: fallback substring match on desktop ID / executable */
+  for (GList *l = apps; matched == NULL && l != NULL; l = l->next)
     {
       GAppInfo *info = G_APP_INFO (l->data);
       const gchar *id = g_app_info_get_id (info);
@@ -613,6 +632,39 @@ should_show_window (WnckWindow *win)
 }
 
 static void
+sync_pinned_visibility (Taskbar *tb)
+{
+  GHashTableIter piter;
+  gpointer pkey, pval;
+  g_hash_table_iter_init (&piter, tb->pinned_buttons);
+  while (g_hash_table_iter_next (&piter, &pkey, &pval))
+    {
+      const gchar *pid = (const gchar *) pkey;
+      GtkWidget *pbtn = GTK_WIDGET (pval);
+      gboolean running = FALSE;
+
+      GHashTableIter aiter;
+      gpointer akey, aval;
+      g_hash_table_iter_init (&aiter, tb->app_buttons);
+      while (g_hash_table_iter_next (&aiter, &akey, &aval))
+        {
+          GtkWidget *abtn = GTK_WIDGET (aval);
+          const gchar *aid = g_object_get_data (G_OBJECT (abtn), "desktop-id");
+          if (aid != NULL && g_strcmp0 (aid, pid) == 0)
+            {
+              running = TRUE;
+              break;
+            }
+        }
+
+      if (running)
+        gtk_widget_hide (pbtn);
+      else
+        gtk_widget_show (pbtn);
+    }
+}
+
+static void
 on_window_opened (WnckScreen *screen, WnckWindow *win, gpointer user_data)
 {
   (void) screen;
@@ -631,18 +683,51 @@ on_window_opened (WnckScreen *screen, WnckWindow *win, gpointer user_data)
   gtk_widget_set_halign (vbox, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (vbox, GTK_ALIGN_CENTER);
 
-  GdkPixbuf *raw = wnck_window_get_icon (win);
+  gchar *desktop_id = guess_desktop_id_for_window (win);
   GdkPixbuf *scaled = NULL;
-  GtkWidget *img;
-  if (raw != NULL)
+  GtkWidget *img = NULL;
+
+  /* Prefer the .desktop Icon= image (shows Chrome profile avatars automatically) */
+  if (desktop_id != NULL)
     {
-      scaled = gdk_pixbuf_scale_simple (raw, APP_ICON_SZ, APP_ICON_SZ, GDK_INTERP_BILINEAR);
-      img = gtk_image_new_from_pixbuf (scaled);
+      GAppInfo *info = find_app_info_by_id (desktop_id);
+      if (info != NULL)
+        {
+          GIcon *gicon = g_app_info_get_icon (info);
+          if (gicon != NULL && G_IS_FILE_ICON (gicon))
+            {
+              GFile *file = g_file_icon_get_file (G_FILE_ICON (gicon));
+              gchar *ipath = file ? g_file_get_path (file) : NULL;
+              if (ipath != NULL)
+                {
+                  scaled = gdk_pixbuf_new_from_file_at_scale (ipath, APP_ICON_SZ, APP_ICON_SZ, TRUE, NULL);
+                  g_free (ipath);
+                }
+            }
+          if (scaled != NULL)
+            img = gtk_image_new_from_pixbuf (scaled);
+          else if (gicon != NULL)
+            {
+              img = gtk_image_new_from_gicon (gicon, GTK_ICON_SIZE_DND);
+              gtk_image_set_pixel_size (GTK_IMAGE (img), APP_ICON_SZ);
+            }
+          g_object_unref (info);
+        }
     }
-  else
+
+  if (img == NULL)
     {
-      img = gtk_image_new_from_icon_name ("application-x-executable", GTK_ICON_SIZE_DND);
-      gtk_image_set_pixel_size (GTK_IMAGE (img), APP_ICON_SZ);
+      GdkPixbuf *raw = wnck_window_get_icon (win);
+      if (raw != NULL)
+        {
+          scaled = gdk_pixbuf_scale_simple (raw, APP_ICON_SZ, APP_ICON_SZ, GDK_INTERP_BILINEAR);
+          img = gtk_image_new_from_pixbuf (scaled);
+        }
+      else
+        {
+          img = gtk_image_new_from_icon_name ("application-x-executable", GTK_ICON_SIZE_DND);
+          gtk_image_set_pixel_size (GTK_IMAGE (img), APP_ICON_SZ);
+        }
     }
   gtk_box_pack_start (GTK_BOX (vbox), img, FALSE, FALSE, 0);
 
@@ -653,7 +738,6 @@ on_window_opened (WnckScreen *screen, WnckWindow *win, gpointer user_data)
 
   gtk_container_add (GTK_CONTAINER (btn), vbox);
   g_object_set_data (G_OBJECT (btn), "wnck-window", win);
-  gchar *desktop_id = guess_desktop_id_for_window (win);
   if (desktop_id != NULL)
     g_object_set_data_full (G_OBJECT (btn), "desktop-id", desktop_id, g_free);
 
@@ -667,6 +751,7 @@ on_window_opened (WnckScreen *screen, WnckWindow *win, gpointer user_data)
   gtk_box_pack_start (GTK_BOX (tb->apps_box), btn, FALSE, FALSE, 2);
   gtk_widget_show_all (btn);
   g_hash_table_insert (tb->app_buttons, win, btn);
+  sync_pinned_visibility (tb);
   update_active_highlight (tb);
 }
 
@@ -680,6 +765,7 @@ on_window_closed (WnckScreen *screen, WnckWindow *win, gpointer user_data)
     {
       gtk_widget_destroy (btn);
       g_hash_table_remove (tb->app_buttons, win);
+      sync_pinned_visibility (tb);
     }
 }
 
