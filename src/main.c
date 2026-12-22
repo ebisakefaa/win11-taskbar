@@ -9,6 +9,17 @@
 #include <glib-unix.h>
 #include <signal.h>
 #include <cairo.h>
+#include <cairo/cairo-xlib.h>
+#include <X11/extensions/Xcomposite.h>
+
+#define THUMB_W         280
+#define THUMB_H         164
+#define HOVER_MAX_CARDS 5
+#define TV_THUMB_W      320
+#define TV_THUMB_H      196
+#define TV_WS_W         216
+#define TV_WS_H         122
+#define TV_MAX_WS       8
 
 #define BAR_HEIGHT     54
 #define BOTTOM_GAP     0
@@ -45,11 +56,31 @@ typedef struct {
   GtkWidget  *dnd_switch;
   WnckHandle *wnck_handle;
   WnckScreen *screen;
-  GHashTable *app_buttons;     /* WnckWindow* -> GtkWidget* */
-  GHashTable *pinned_buttons;  /* desktop_id  -> GtkWidget* */
+  GHashTable *app_groups;      /* group_key (char*) -> AppGroup* */
+  GHashTable *win_to_group;    /* WnckWindow*       -> AppGroup* */
+  GHashTable      *thumb_cache; /* WnckWindow* -> cairo_surface_t* */
+  GtkWidget       *tv_windows_box;
+  GtkWidget       *tv_ws_strip;
+  cairo_surface_t *tv_wallpaper;
+  gint        tv_selected_ws;
+  guint       tv_refresh_id;
+  GHashTable *pinned_buttons;  /* desktop_id        -> GtkWidget* */
   GPtrArray  *pinned_ids;      /* char* */
+  GtkWidget  *hover_win;
+  GtkWidget  *hover_box;
+  gpointer    hover_group;     /* AppGroup* currently shown */
+  guint       hover_show_id;
+  guint       hover_hide_id;
   gboolean    syncing_search;
 } Taskbar;
+
+typedef struct {
+  Taskbar   *tb;
+  gchar     *group_key;
+  gchar     *desktop_id;
+  GtkWidget *btn;
+  GPtrArray *windows;          /* WnckWindow* */
+} AppGroup;
 
 static void
 free_str_notify (gpointer data, GClosure *closure)
@@ -74,6 +105,12 @@ static const GtkTargetEntry dnd_targets[] = {
 /* ---------- Forward declarations ---------- */
 static void show_start_menu (Taskbar *tb, const gchar *initial_query);
 static void update_active_highlight (Taskbar *tb);
+static void hide_hover_preview (Taskbar *tb);
+static void show_hover_preview (Taskbar *tb, AppGroup *grp);
+static void app_group_free (gpointer data);
+static void place_group_at_pinned_slot (Taskbar *tb, AppGroup *grp);
+static void sync_pinned_visibility (Taskbar *tb);
+static void rebuild_task_view (Taskbar *tb, gint select_ws);
 static void pin_app_id (Taskbar *tb, const gchar *desktop_id);
 static void unpin_app_id (Taskbar *tb, const gchar *desktop_id);
 static gboolean is_app_pinned (Taskbar *tb, const gchar *desktop_id);
@@ -445,15 +482,36 @@ on_ctx_close_win (GtkMenuItem *item, gpointer user_data)
 }
 
 static void
+on_ctx_close_group (GtkMenuItem *item, gpointer user_data)
+{
+  Taskbar *tb = g_object_get_data (G_OBJECT (item), "taskbar");
+  const gchar *key = user_data;
+  if (tb == NULL || key == NULL)
+    return;
+  AppGroup *grp = g_hash_table_lookup (tb->app_groups, key);
+  if (grp == NULL)
+    return;
+  guint32 ts = gtk_get_current_event_time ();
+  GPtrArray *copy = g_ptr_array_new ();
+  for (guint i = 0; i < grp->windows->len; i++)
+    g_ptr_array_add (copy, g_ptr_array_index (grp->windows, i));
+  for (guint i = 0; i < copy->len; i++)
+    wnck_window_close (WNCK_WINDOW (g_ptr_array_index (copy, i)), ts);
+  g_ptr_array_free (copy, TRUE);
+}
+
+static void
 popup_taskbar_context_menu (Taskbar *tb, GtkWidget *btn, GdkEventButton *ev,
-                            const gchar *desktop_id, WnckWindow *win)
+                            const gchar *desktop_id, AppGroup *grp)
 {
   (void) btn;
+  hide_hover_preview (tb);
   GtkWidget *menu = gtk_menu_new ();
+  gboolean has_windows = (grp != NULL && grp->windows->len > 0);
 
   if (desktop_id != NULL)
     {
-      GtkWidget *launch_item = gtk_menu_item_new_with_label (win ? "New window" : "Open");
+      GtkWidget *launch_item = gtk_menu_item_new_with_label (has_windows ? "New window" : "Open");
       g_signal_connect_data (launch_item, "activate", G_CALLBACK (on_ctx_launch),
                              g_strdup (desktop_id), free_str_notify, 0);
       gtk_menu_shell_append (GTK_MENU_SHELL (menu), launch_item);
@@ -466,19 +524,33 @@ popup_taskbar_context_menu (Taskbar *tb, GtkWidget *btn, GdkEventButton *ev,
       gtk_menu_shell_append (GTK_MENU_SHELL (menu), pin_item);
     }
 
-  if (win != NULL)
+  if (has_windows)
     {
       if (desktop_id != NULL)
         gtk_menu_shell_append (GTK_MENU_SHELL (menu), gtk_separator_menu_item_new ());
 
-      GtkWidget *min_item = gtk_menu_item_new_with_label (
-          wnck_window_is_minimized (win) ? "Restore" : "Minimize");
-      g_signal_connect (min_item, "activate", G_CALLBACK (on_ctx_minimize_restore), win);
-      gtk_menu_shell_append (GTK_MENU_SHELL (menu), min_item);
+      if (grp->windows->len == 1)
+        {
+          WnckWindow *win = WNCK_WINDOW (g_ptr_array_index (grp->windows, 0));
+          GtkWidget *min_item = gtk_menu_item_new_with_label (
+              wnck_window_is_minimized (win) ? "Restore" : "Minimize");
+          g_signal_connect (min_item, "activate", G_CALLBACK (on_ctx_minimize_restore), win);
+          gtk_menu_shell_append (GTK_MENU_SHELL (menu), min_item);
 
-      GtkWidget *close_item = gtk_menu_item_new_with_label ("Close window");
-      g_signal_connect (close_item, "activate", G_CALLBACK (on_ctx_close_win), win);
-      gtk_menu_shell_append (GTK_MENU_SHELL (menu), close_item);
+          GtkWidget *close_item = gtk_menu_item_new_with_label ("Close window");
+          g_signal_connect (close_item, "activate", G_CALLBACK (on_ctx_close_win), win);
+          gtk_menu_shell_append (GTK_MENU_SHELL (menu), close_item);
+        }
+      else
+        {
+          gchar *lbl = g_strdup_printf ("Close all windows (%u)", grp->windows->len);
+          GtkWidget *close_all = gtk_menu_item_new_with_label (lbl);
+          g_free (lbl);
+          g_object_set_data (G_OBJECT (close_all), "taskbar", tb);
+          g_signal_connect_data (close_all, "activate", G_CALLBACK (on_ctx_close_group),
+                                 g_strdup (grp->group_key), free_str_notify, 0);
+          gtk_menu_shell_append (GTK_MENU_SHELL (menu), close_all);
+        }
     }
 
   gtk_widget_show_all (menu);
@@ -492,8 +564,8 @@ on_taskbar_btn_press (GtkWidget *btn, GdkEventButton *ev, gpointer user_data)
     return FALSE;
   Taskbar *tb = user_data;
   const gchar *desktop_id = g_object_get_data (G_OBJECT (btn), "desktop-id");
-  WnckWindow *win = g_object_get_data (G_OBJECT (btn), "wnck-window");
-  popup_taskbar_context_menu (tb, btn, ev, desktop_id, win);
+  AppGroup *grp = g_object_get_data (G_OBJECT (btn), "app-group");
+  popup_taskbar_context_menu (tb, btn, ev, desktop_id, grp);
   return TRUE;
 }
 
@@ -569,6 +641,17 @@ pin_app_id (Taskbar *tb, const gchar *desktop_id)
   g_ptr_array_add (tb->pinned_ids, g_strdup (desktop_id));
   save_pinned_ids (tb);
   add_pinned_button (tb, desktop_id);
+
+  GHashTableIter giter;
+  gpointer gkey, gval;
+  g_hash_table_iter_init (&giter, tb->app_groups);
+  while (g_hash_table_iter_next (&giter, &gkey, &gval))
+    {
+      AppGroup *grp = gval;
+      if (grp->desktop_id != NULL && g_strcmp0 (grp->desktop_id, desktop_id) == 0)
+        place_group_at_pinned_slot (tb, grp);
+    }
+  sync_pinned_visibility (tb);
 }
 
 static void
@@ -593,16 +676,1021 @@ unpin_app_id (Taskbar *tb, const gchar *desktop_id)
     }
 }
 
-/* ---------- Running Windows ---------- */
+/* ---------- Running Windows (Dynamic Chrome Badges + Grouping + Hover Close) ---------- */
 static void
-on_app_clicked (GtkButton *btn, gpointer user_data)
+app_group_free (gpointer data)
+{
+  AppGroup *grp = data;
+  if (grp == NULL)
+    return;
+  g_free (grp->group_key);
+  g_free (grp->desktop_id);
+  if (grp->windows != NULL)
+    g_ptr_array_free (grp->windows, TRUE);
+  g_free (grp);
+}
+
+/* Dynamically composite a Chrome profile photo or colored initial badge for any Chrome profile */
+static GdkPixbuf *
+build_chrome_profile_badge_pixbuf (WnckWindow *win)
+{
+  const gchar *cls = wnck_window_get_class_instance_name (win);
+  const gchar *grp = wnck_window_get_class_group_name (win);
+  gchar *profile_dir = NULL;
+  gchar *profile_label = NULL;
+
+  if (cls != NULL && g_ascii_strncasecmp (cls, "google-chrome", 13) == 0)
+    {
+      const gchar *lp = strchr (cls, '(');
+      const gchar *rp = lp ? strrchr (lp, ')') : NULL;
+      if (lp != NULL && rp != NULL && rp > lp + 1)
+        {
+          profile_dir = g_strndup (lp + 1, (gsize) (rp - lp - 1));
+          gchar *base = g_path_get_basename (profile_dir);
+          const gchar *clean = (base != NULL && base[0] == '_' && base[1] != '\0') ? base + 1 : base;
+          if (clean != NULL && clean[0] != '\0')
+            profile_label = g_strdup (clean);
+          g_free (base);
+        }
+    }
+
+  if (profile_label == NULL && grp != NULL && g_str_has_prefix (grp, "chrome-profile-"))
+    {
+      const gchar *suffix = grp + strlen ("chrome-profile-");
+      if (suffix[0] != '\0')
+        profile_label = g_strdup (suffix);
+    }
+
+  if (profile_dir == NULL && profile_label == NULL)
+    return NULL;
+
+  GdkPixbuf *base_pix = gtk_icon_theme_load_icon (gtk_icon_theme_get_default (),
+                                                  "google-chrome",
+                                                  APP_ICON_SZ,
+                                                  GTK_ICON_LOOKUP_FORCE_SIZE,
+                                                  NULL);
+  if (base_pix == NULL)
+    {
+      GdkPixbuf *raw = wnck_window_get_icon (win);
+      if (raw != NULL)
+        base_pix = gdk_pixbuf_scale_simple (raw, APP_ICON_SZ, APP_ICON_SZ, GDK_INTERP_BILINEAR);
+    }
+  if (base_pix == NULL)
+    {
+      g_free (profile_dir);
+      g_free (profile_label);
+      return NULL;
+    }
+
+  GdkPixbuf *avatar_pix = NULL;
+  if (profile_dir != NULL)
+    {
+      const gchar *candidates[] = {
+        "Default/Google Profile Picture.png",
+        "Profile 1/Google Profile Picture.png",
+        "Google Profile Picture.png",
+        NULL
+      };
+      for (int i = 0; candidates[i] != NULL; i++)
+        {
+          gchar *pic_path = g_build_filename (profile_dir, candidates[i], NULL);
+          if (g_file_test (pic_path, G_FILE_TEST_IS_REGULAR))
+            {
+              avatar_pix = gdk_pixbuf_new_from_file_at_scale (pic_path, 16, 16, FALSE, NULL);
+              g_free (pic_path);
+              if (avatar_pix != NULL)
+                break;
+            }
+          else
+            g_free (pic_path);
+        }
+    }
+
+  cairo_surface_t *surf = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, APP_ICON_SZ, APP_ICON_SZ);
+  cairo_t *cr = cairo_create (surf);
+
+  gdk_cairo_set_source_pixbuf (cr, base_pix, 0, 0);
+  cairo_paint (cr);
+
+  const double pi2 = 6.28318530717958647692;
+  const double r = 8.0;
+  const double cx = (double) APP_ICON_SZ - r - 1.0;
+  const double cy = r + 1.0;
+
+  cairo_arc (cr, cx, cy, r + 1.0, 0.0, pi2);
+  cairo_set_source_rgba (cr, 0.08, 0.09, 0.12, 0.95);
+  cairo_fill (cr);
+
+  if (avatar_pix != NULL)
+    {
+      cairo_save (cr);
+      cairo_arc (cr, cx, cy, r - 0.5, 0.0, pi2);
+      cairo_clip (cr);
+      gdk_cairo_set_source_pixbuf (cr, avatar_pix, cx - r, cy - r);
+      cairo_paint (cr);
+      cairo_restore (cr);
+    }
+  else
+    {
+      static const double palette[][3] = {
+        { 0.20, 0.52, 0.96 },
+        { 0.14, 0.72, 0.56 },
+        { 0.92, 0.48, 0.18 },
+        { 0.62, 0.42, 0.94 },
+        { 0.88, 0.28, 0.46 },
+        { 0.16, 0.66, 0.82 }
+      };
+      guint h = profile_label ? g_str_hash (profile_label) : 0;
+      const double *c = palette[h % 6];
+
+      cairo_arc (cr, cx, cy, r - 0.5, 0.0, pi2);
+      cairo_set_source_rgb (cr, c[0], c[1], c[2]);
+      cairo_fill (cr);
+
+      if (profile_label != NULL && profile_label[0] != '\0')
+        {
+          char letter[2] = { g_ascii_toupper (profile_label[0]), '\0' };
+          cairo_text_extents_t ext;
+          cairo_select_font_face (cr, "Sans", CAIRO_FONT_SLANT_NORMAL, CAIRO_FONT_WEIGHT_BOLD);
+          cairo_set_font_size (cr, 10.5);
+          cairo_text_extents (cr, letter, &ext);
+          cairo_set_source_rgb (cr, 1.0, 1.0, 1.0);
+          cairo_move_to (cr, cx - (ext.width / 2.0 + ext.x_bearing),
+                             cy - (ext.height / 2.0 + ext.y_bearing));
+          cairo_show_text (cr, letter);
+        }
+    }
+
+  cairo_arc (cr, cx, cy, r, 0.0, pi2);
+  cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, 0.88);
+  cairo_set_line_width (cr, 1.2);
+  cairo_stroke (cr);
+
+  GdkPixbuf *result = gdk_pixbuf_get_from_surface (surf, 0, 0, APP_ICON_SZ, APP_ICON_SZ);
+  cairo_destroy (cr);
+  cairo_surface_destroy (surf);
+  g_object_unref (base_pix);
+  if (avatar_pix != NULL)
+    g_object_unref (avatar_pix);
+  g_free (profile_dir);
+  g_free (profile_label);
+  return result;
+}
+
+/* Groups same-app windows together while keeping distinct Chrome profiles / WM_CLASS instances separate */
+static gchar *
+compute_window_group_key (WnckWindow *win, const gchar *desktop_id)
+{
+  const gchar *cls = wnck_window_get_class_instance_name (win);
+  const gchar *grp = wnck_window_get_class_group_name (win);
+  gchar *lcls = (cls != NULL && cls[0] != '\0') ? g_ascii_strdown (cls, -1) : NULL;
+  gchar *lgrp = (grp != NULL && grp[0] != '\0') ? g_ascii_strdown (grp, -1) : NULL;
+  gchar *key;
+
+  if (desktop_id != NULL && lcls != NULL)
+    key = g_strdup_printf ("app:%s|cls:%s", desktop_id, lcls);
+  else if (desktop_id != NULL)
+    key = g_strdup_printf ("app:%s", desktop_id);
+  else if (lcls != NULL)
+    key = g_strdup_printf ("cls:%s", lcls);
+  else if (lgrp != NULL)
+    key = g_strdup_printf ("grp:%s", lgrp);
+  else
+    key = g_strdup_printf ("win:%lu", wnck_window_get_xid (win));
+
+  g_free (lcls);
+  g_free (lgrp);
+  return key;
+}
+
+static gboolean
+any_other_flyout_visible (Taskbar *tb)
+{
+  if ((tb->start_menu != NULL && gtk_widget_get_visible (tb->start_menu)) ||
+      (tb->task_view_win != NULL && gtk_widget_get_visible (tb->task_view_win)) ||
+      (tb->notif_win != NULL && gtk_widget_get_visible (tb->notif_win)) ||
+      (tb->kbd_win != NULL && gtk_widget_get_visible (tb->kbd_win)))
+    return TRUE;
+
+  if (tb->screen != NULL)
+    {
+      WnckWindow *active = wnck_screen_get_active_window (tb->screen);
+      if (active != NULL && wnck_window_is_fullscreen (active))
+        return TRUE;
+    }
+  return FALSE;
+}
+
+static void
+hide_hover_preview (Taskbar *tb)
+{
+  if (tb == NULL)
+    return;
+  if (tb->hover_show_id != 0)
+    {
+      g_source_remove (tb->hover_show_id);
+      tb->hover_show_id = 0;
+    }
+  if (tb->hover_hide_id != 0)
+    {
+      g_source_remove (tb->hover_hide_id);
+      tb->hover_hide_id = 0;
+    }
+  tb->hover_group = NULL;
+  if (tb->hover_win != NULL)
+    gtk_widget_hide (tb->hover_win);
+}
+
+static gboolean
+on_hover_poll_check (gpointer user_data)
+{
+  Taskbar *tb = user_data;
+  AppGroup *grp = tb->hover_group;
+
+  if (tb->hover_win == NULL || !gtk_widget_get_visible (tb->hover_win) ||
+      grp == NULL || grp->btn == NULL || any_other_flyout_visible (tb))
+    {
+      tb->hover_hide_id = 0;
+      hide_hover_preview (tb);
+      return G_SOURCE_REMOVE;
+    }
+
+  GdkDisplay *display = gtk_widget_get_display (tb->window);
+  GdkSeat *seat = display != NULL ? gdk_display_get_default_seat (display) : NULL;
+  GdkDevice *pointer = seat != NULL ? gdk_seat_get_pointer (seat) : NULL;
+  if (pointer == NULL)
+    return G_SOURCE_CONTINUE;
+
+  gint px = 0, py = 0;
+  gdk_device_get_position (pointer, NULL, &px, &py);
+
+  gint hx = 0, hy = 0, wx = 0, wy = 0, bx = 0, by = 0;
+  GtkAllocation halloc, balloc, walloc;
+  gtk_window_get_position (GTK_WINDOW (tb->hover_win), &hx, &hy);
+  gtk_widget_get_allocation (tb->hover_win, &halloc);
+  gtk_window_get_position (GTK_WINDOW (tb->window), &wx, &wy);
+  gtk_widget_get_allocation (tb->window, &walloc);
+  gtk_widget_get_allocation (grp->btn, &balloc);
+  gtk_widget_translate_coordinates (grp->btn, tb->window, 0, 0, &bx, &by);
+
+  gboolean in_card_or_bridge = (px >= hx - 6 && px <= hx + halloc.width + 6 &&
+                                py >= hy - 6 && py <= wy + 2);
+  gboolean in_btn = (px >= wx + bx - 2 && px <= wx + bx + balloc.width + 2 &&
+                     py >= wy && py <= wy + walloc.height);
+
+  if (in_card_or_bridge || in_btn)
+    return G_SOURCE_CONTINUE;
+
+  tb->hover_hide_id = 0;
+  hide_hover_preview (tb);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+destroy_child_widget (GtkWidget *widget, gpointer user_data)
+{
+  (void) user_data;
+  gtk_widget_destroy (widget);
+}
+
+static void
+cairo_rounded_rect (cairo_t *cr, double x, double y, double w, double h, double r)
+{
+  const double half_pi = 1.57079632679489661923;
+  cairo_new_sub_path (cr);
+  cairo_arc (cr, x + w - r, y + r,     r, -half_pi, 0.0);
+  cairo_arc (cr, x + w - r, y + h - r, r, 0.0,      half_pi);
+  cairo_arc (cr, x + r,     y + h - r, r, half_pi,  2.0 * half_pi);
+  cairo_arc (cr, x + r,     y + r,     r, 2.0 * half_pi, 3.0 * half_pi);
+  cairo_close_path (cr);
+}
+
+static void
+destroy_cairo_surface (gpointer data)
+{
+  if (data != NULL)
+    cairo_surface_destroy ((cairo_surface_t *) data);
+}
+
+static gint
+get_taskbar_scale (Taskbar *tb)
+{
+  if (tb != NULL && tb->window != NULL)
+    {
+      gint sf = gtk_widget_get_scale_factor (tb->window);
+      if (sf >= 1)
+        return sf;
+    }
+  return 1;
+}
+
+/* Progressive 2x mipmap halving followed by CAIRO_FILTER_BEST (Lanczos) */
+static cairo_surface_t *
+scale_surface_crisp (cairo_surface_t *src, gint src_w, gint src_h, gint dst_w, gint dst_h)
+{
+  if (src == NULL || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0)
+    return NULL;
+
+  cairo_surface_t *cur = cairo_surface_reference (src);
+  gint cw = src_w;
+  gint ch = src_h;
+
+  while (cw > dst_w * 2 && ch > dst_h * 2)
+    {
+      gint nw = MAX (dst_w, cw / 2);
+      gint nh = MAX (dst_h, ch / 2);
+      double csx = 1.0, csy = 1.0;
+      cairo_surface_get_device_scale (cur, &csx, &csy);
+
+      cairo_surface_t *next = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, nw, nh);
+      cairo_t *cr = cairo_create (next);
+      cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
+      cairo_scale (cr, ((double) nw * csx) / (double) cw, ((double) nh * csy) / (double) ch);
+      cairo_set_source_surface (cr, cur, 0.0, 0.0);
+      cairo_pattern_set_filter (cairo_get_source (cr), CAIRO_FILTER_BILINEAR);
+      cairo_paint (cr);
+      cairo_destroy (cr);
+
+      cairo_surface_destroy (cur);
+      cur = next;
+      cw = nw;
+      ch = nh;
+    }
+
+  double csx = 1.0, csy = 1.0;
+  cairo_surface_get_device_scale (cur, &csx, &csy);
+
+  cairo_surface_t *out = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, dst_w, dst_h);
+  cairo_t *cr = cairo_create (out);
+  cairo_set_operator (cr, CAIRO_OPERATOR_SOURCE);
+  cairo_scale (cr, ((double) dst_w * csx) / (double) cw, ((double) dst_h * csy) / (double) ch);
+  cairo_set_source_surface (cr, cur, 0.0, 0.0);
+  cairo_pattern_set_filter (cairo_get_source (cr), CAIRO_FILTER_BEST);
+  cairo_paint (cr);
+  cairo_destroy (cr);
+
+  cairo_surface_destroy (cur);
+  return out;
+}
+
+/* Subtle 3x3 unsharp mask on opaque interior pixels to restore crispness to downscaled text */
+static void
+sharpen_opaque_surface (cairo_surface_t *surf, gint amount_pct)
+{
+  if (surf == NULL || amount_pct <= 0)
+    return;
+
+  cairo_surface_flush (surf);
+  gint w = cairo_image_surface_get_width (surf);
+  gint h = cairo_image_surface_get_height (surf);
+  gint stride = cairo_image_surface_get_stride (surf);
+  guchar *data = cairo_image_surface_get_data (surf);
+  if (data == NULL || w < 3 || h < 3 || stride <= 0)
+    return;
+
+  gsize bytes = (gsize) h * (gsize) stride;
+  guchar *orig = g_malloc (bytes);
+  memcpy (orig, data, bytes);
+
+  for (gint y = 1; y < h - 1; y++)
+    {
+      const guint32 *r0 = (const guint32 *) (orig + (gsize) (y - 1) * (gsize) stride);
+      const guint32 *r1 = (const guint32 *) (orig + (gsize) y       * (gsize) stride);
+      const guint32 *r2 = (const guint32 *) (orig + (gsize) (y + 1) * (gsize) stride);
+      guint32       *dst = (guint32 *)      (data + (gsize) y       * (gsize) stride);
+
+      for (gint x = 1; x < w - 1; x++)
+        {
+          guint32 c = r1[x];
+          if ((c >> 24) != 0xff)
+            continue;
+          if (((r0[x - 1] & r0[x] & r0[x + 1] &
+                r1[x - 1] &         r1[x + 1] &
+                r2[x - 1] & r2[x] & r2[x + 1]) >> 24) != 0xff)
+            continue;
+
+          gint cr_c = (gint) ((c >> 16) & 0xff);
+          gint cg_c = (gint) ((c >> 8)  & 0xff);
+          gint cb_c = (gint) (c & 0xff);
+
+          gint br = (4 * cr_c
+                     + 2 * (gint) (((r1[x - 1] >> 16) & 0xff) + ((r1[x + 1] >> 16) & 0xff)
+                                 + ((r0[x]     >> 16) & 0xff) + ((r2[x]     >> 16) & 0xff))
+                     + (gint) (((r0[x - 1] >> 16) & 0xff) + ((r0[x + 1] >> 16) & 0xff)
+                             + ((r2[x - 1] >> 16) & 0xff) + ((r2[x + 1] >> 16) & 0xff)) + 8) >> 4;
+          gint bg = (4 * cg_c
+                     + 2 * (gint) (((r1[x - 1] >> 8) & 0xff) + ((r1[x + 1] >> 8) & 0xff)
+                                 + ((r0[x]     >> 8) & 0xff) + ((r2[x]     >> 8) & 0xff))
+                     + (gint) (((r0[x - 1] >> 8) & 0xff) + ((r0[x + 1] >> 8) & 0xff)
+                             + ((r2[x - 1] >> 8) & 0xff) + ((r2[x + 1] >> 8) & 0xff)) + 8) >> 4;
+          gint bb = (4 * cb_c
+                     + 2 * (gint) ((r1[x - 1] & 0xff) + (r1[x + 1] & 0xff)
+                                 + (r0[x]     & 0xff) + (r2[x]     & 0xff))
+                     + (gint) ((r0[x - 1] & 0xff) + (r0[x + 1] & 0xff)
+                             + (r2[x - 1] & 0xff) + (r2[x + 1] & 0xff)) + 8) >> 4;
+
+          gint nr = CLAMP (cr_c + ((cr_c - br) * amount_pct) / 100, 0, 255);
+          gint ng = CLAMP (cg_c + ((cg_c - bg) * amount_pct) / 100, 0, 255);
+          gint nb = CLAMP (cb_c + ((cb_c - bb) * amount_pct) / 100, 0, 255);
+
+          dst[x] = 0xff000000u | ((guint32) nr << 16) | ((guint32) ng << 8) | (guint32) nb;
+        }
+    }
+
+  g_free (orig);
+  cairo_surface_mark_dirty (surf);
+}
+
+static cairo_surface_t *
+capture_live_window_surface (Taskbar *tb, WnckWindow *win, gint out_w, gint out_h)
+{
+  if (tb == NULL || win == NULL || wnck_window_is_minimized (win))
+    return NULL;
+
+  GdkDisplay *gdk_dpy = gtk_widget_get_display (tb->window);
+  if (gdk_dpy == NULL || !GDK_IS_X11_DISPLAY (gdk_dpy))
+    return NULL;
+
+  Display *dpy = GDK_DISPLAY_XDISPLAY (gdk_dpy);
+  int ev_base = 0, err_base = 0;
+  if (!XCompositeQueryExtension (dpy, &ev_base, &err_base))
+    return NULL;
+
+  Window client_xid = (Window) wnck_window_get_xid (win);
+  if (client_xid == None)
+    return NULL;
+
+  cairo_surface_t *raw_surf = NULL;
+  gint src_w = 0, src_h = 0;
+
+  gdk_x11_display_error_trap_push (gdk_dpy);
+
+  Window target = client_xid;
+  for (int depth = 0; depth < 16; depth++)
+    {
+      Window root_ret = None, parent = None;
+      Window *children = NULL;
+      unsigned int nchildren = 0;
+      if (!XQueryTree (dpy, target, &root_ret, &parent, &children, &nchildren))
+        break;
+      if (children != NULL)
+        XFree (children);
+      if (parent == None || parent == root_ret)
+        break;
+      target = parent;
+    }
+
+  XWindowAttributes attr;
+  Pixmap pm = None;
+  if (XGetWindowAttributes (dpy, target, &attr) &&
+      attr.map_state == IsViewable && attr.width > 4 && attr.height > 4)
+    {
+      pm = XCompositeNameWindowPixmap (dpy, target);
+      XSync (dpy, False);
+    }
+
+  if (gdk_x11_display_error_trap_pop (gdk_dpy) != 0)
+    pm = None;
+
+  if (pm != None)
+    {
+      gdk_x11_display_error_trap_push (gdk_dpy);
+      cairo_surface_t *src_surf = cairo_xlib_surface_create (dpy, pm, attr.visual, attr.width, attr.height);
+      if (src_surf != NULL && cairo_surface_status (src_surf) == CAIRO_STATUS_SUCCESS)
+        {
+          cairo_surface_t *tmp = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, attr.width, attr.height);
+          cairo_t *rcr = cairo_create (tmp);
+          cairo_set_operator (rcr, CAIRO_OPERATOR_SOURCE);
+          cairo_set_source_surface (rcr, src_surf, 0.0, 0.0);
+          cairo_paint (rcr);
+          cairo_destroy (rcr);
+          cairo_surface_flush (tmp);
+          XSync (dpy, False);
+
+          if (gdk_x11_display_error_trap_pop (gdk_dpy) == 0)
+            {
+              raw_surf = tmp;
+              src_w = attr.width;
+              src_h = attr.height;
+            }
+          else
+            {
+              cairo_surface_destroy (tmp);
+            }
+        }
+      else
+        {
+          gdk_x11_display_error_trap_pop_ignored (gdk_dpy);
+        }
+
+      if (src_surf != NULL)
+        cairo_surface_destroy (src_surf);
+
+      gdk_x11_display_error_trap_push (gdk_dpy);
+      XFreePixmap (dpy, pm);
+      XSync (dpy, False);
+      gdk_x11_display_error_trap_pop_ignored (gdk_dpy);
+    }
+
+  if (raw_surf == NULL)
+    return NULL;
+
+  gint sf = get_taskbar_scale (tb);
+  gint pw = out_w * sf;
+  gint ph = out_h * sf;
+  double rad = 7.0 * (double) sf;
+
+  double sx = (double) pw / (double) src_w;
+  double sy = (double) ph / (double) src_h;
+  double scale = MIN (sx, sy);
+  gint draw_w = MAX (1, (gint) ((double) src_w * scale + 0.5));
+  gint draw_h = MAX (1, (gint) ((double) src_h * scale + 0.5));
+  gint ox = (pw - draw_w) / 2;
+  gint oy = (ph - draw_h) / 2;
+
+  cairo_surface_t *scaled = scale_surface_crisp (raw_surf, src_w, src_h, draw_w, draw_h);
+  cairo_surface_destroy (raw_surf);
+  if (scaled == NULL)
+    return NULL;
+
+  cairo_surface_t *dst_surf = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, pw, ph);
+  cairo_t *cr = cairo_create (dst_surf);
+
+  cairo_rounded_rect (cr, 0.0, 0.0, (double) pw, (double) ph, rad);
+  cairo_clip (cr);
+
+  cairo_set_source_rgba (cr, 0.09, 0.10, 0.13, 1.0);
+  cairo_paint (cr);
+
+  cairo_set_source_surface (cr, scaled, (double) ox, (double) oy);
+  cairo_paint (cr);
+  cairo_surface_destroy (scaled);
+
+  sharpen_opaque_surface (dst_surf, 32);
+
+  cairo_rounded_rect (cr, 0.5 * sf, 0.5 * sf, (double) pw - (double) sf, (double) ph - (double) sf, rad);
+  cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, 0.12);
+  cairo_set_line_width (cr, (double) sf);
+  cairo_stroke (cr);
+  cairo_destroy (cr);
+
+  cairo_surface_set_device_scale (dst_surf, (double) sf, (double) sf);
+  return dst_surf;
+}
+
+static cairo_surface_t *
+build_fallback_surface (Taskbar *tb, WnckWindow *win, gint out_w, gint out_h)
+{
+  gint sf = get_taskbar_scale (tb);
+  gint pw = out_w * sf;
+  gint ph = out_h * sf;
+  double rad = 7.0 * (double) sf;
+
+  cairo_surface_t *dst_surf = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, pw, ph);
+  cairo_t *cr = cairo_create (dst_surf);
+
+  cairo_rounded_rect (cr, 0.0, 0.0, (double) pw, (double) ph, rad);
+  cairo_clip (cr);
+
+  cairo_set_source_rgba (cr, 0.13, 0.15, 0.20, 0.96);
+  cairo_paint (cr);
+
+  GdkPixbuf *icon = wnck_window_get_icon (win);
+  if (icon != NULL)
+    {
+      gint isz = 56 * sf;
+      GdkPixbuf *sc = gdk_pixbuf_scale_simple (icon, isz, isz, GDK_INTERP_HYPER);
+      if (sc != NULL)
+        {
+          gdk_cairo_set_source_pixbuf (cr, sc, (pw - isz) / 2, (ph - isz) / 2);
+          cairo_paint (cr);
+          g_object_unref (sc);
+        }
+    }
+
+  cairo_rounded_rect (cr, 0.5 * sf, 0.5 * sf, (double) pw - (double) sf, (double) ph - (double) sf, rad);
+  cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, 0.12);
+  cairo_set_line_width (cr, (double) sf);
+  cairo_stroke (cr);
+  cairo_destroy (cr);
+
+  cairo_surface_set_device_scale (dst_surf, (double) sf, (double) sf);
+  return dst_surf;
+}
+
+static cairo_surface_t *
+get_or_update_window_thumbnail (Taskbar *tb, WnckWindow *win, gint out_w, gint out_h)
+{
+  gint sf = get_taskbar_scale (tb);
+  cairo_surface_t *live = capture_live_window_surface (tb, win, out_w, out_h);
+  if (live != NULL)
+    {
+      cairo_surface_t *prev = g_hash_table_lookup (tb->thumb_cache, win);
+      if (prev == NULL || out_w >= TV_THUMB_W ||
+          cairo_image_surface_get_width (prev) <= out_w * sf)
+        g_hash_table_replace (tb->thumb_cache, win, cairo_surface_reference (live));
+      return live;
+    }
+
+  cairo_surface_t *cached = g_hash_table_lookup (tb->thumb_cache, win);
+  if (cached != NULL)
+    {
+      gint cw = cairo_image_surface_get_width (cached);
+      gint ch = cairo_image_surface_get_height (cached);
+      gint pw = out_w * sf;
+      gint ph = out_h * sf;
+      if (cw == pw && ch == ph)
+        return cairo_surface_reference (cached);
+
+      cairo_surface_t *resized = scale_surface_crisp (cached, cw, ch, pw, ph);
+      if (resized != NULL)
+        {
+          cairo_surface_set_device_scale (resized, (double) sf, (double) sf);
+          return resized;
+        }
+    }
+
+  return build_fallback_surface (tb, win, out_w, out_h);
+}
+
+static void
+cache_window_thumbnail (Taskbar *tb, WnckWindow *win)
+{
+  if (tb == NULL || win == NULL || !g_hash_table_contains (tb->win_to_group, win))
+    return;
+  cairo_surface_t *live = capture_live_window_surface (tb, win, TV_THUMB_W, TV_THUMB_H);
+  if (live != NULL)
+    g_hash_table_replace (tb->thumb_cache, win, live);
+}
+
+static void
+on_hover_row_activate (GtkButton *btn, gpointer user_data)
+{
+  Taskbar *tb = g_object_get_data (G_OBJECT (btn), "taskbar");
+  WnckWindow *win = WNCK_WINDOW (user_data);
+  if (tb != NULL)
+    {
+      if (g_hash_table_contains (tb->win_to_group, win))
+        wnck_window_activate (win, gtk_get_current_event_time ());
+      hide_hover_preview (tb);
+    }
+}
+
+static gboolean
+on_hover_card_button_press (GtkWidget *widget, GdkEventButton *ev, gpointer user_data)
+{
+  if (ev->button != GDK_BUTTON_MIDDLE)
+    return FALSE;
+  Taskbar *tb = g_object_get_data (G_OBJECT (widget), "taskbar");
+  WnckWindow *win = WNCK_WINDOW (user_data);
+  if (tb != NULL && g_hash_table_contains (tb->win_to_group, win))
+    wnck_window_close (win, ev->time);
+  return TRUE;
+}
+
+static void
+on_hover_row_close (GtkButton *btn, gpointer user_data)
+{
+  Taskbar *tb = g_object_get_data (G_OBJECT (btn), "taskbar");
+  WnckWindow *win = WNCK_WINDOW (user_data);
+  if (tb != NULL && g_hash_table_contains (tb->win_to_group, win))
+    wnck_window_close (win, gtk_get_current_event_time ());
+}
+
+static void
+ensure_hover_window (Taskbar *tb)
+{
+  if (tb->hover_win != NULL)
+    return;
+
+  tb->hover_win = gtk_window_new (GTK_WINDOW_TOPLEVEL);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->hover_win), "hover-preview-window");
+  gtk_window_set_decorated (GTK_WINDOW (tb->hover_win), FALSE);
+  gtk_window_set_skip_taskbar_hint (GTK_WINDOW (tb->hover_win), TRUE);
+  gtk_window_set_skip_pager_hint (GTK_WINDOW (tb->hover_win), TRUE);
+  gtk_window_set_accept_focus (GTK_WINDOW (tb->hover_win), FALSE);
+  gtk_window_set_keep_above (GTK_WINDOW (tb->hover_win), TRUE);
+  gtk_window_set_type_hint (GTK_WINDOW (tb->hover_win), GDK_WINDOW_TYPE_HINT_UTILITY);
+
+  GdkScreen *gs = gtk_widget_get_screen (tb->hover_win);
+  GdkVisual *vis = gdk_screen_get_rgba_visual (gs);
+  if (vis != NULL)
+    gtk_widget_set_visual (tb->hover_win, vis);
+  gtk_widget_set_app_paintable (tb->hover_win, TRUE);
+
+  tb->hover_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->hover_box), "hover-card-outer");
+  gtk_container_add (GTK_CONTAINER (tb->hover_win), tb->hover_box);
+}
+
+static void
+show_hover_preview (Taskbar *tb, AppGroup *grp)
+{
+  if (tb == NULL || grp == NULL || grp->windows->len == 0 || any_other_flyout_visible (tb))
+    return;
+
+  ensure_hover_window (tb);
+  tb->hover_group = grp;
+
+  gtk_container_foreach (GTK_CONTAINER (tb->hover_box), destroy_child_widget, NULL);
+
+  gboolean use_cards = (grp->windows->len <= HOVER_MAX_CARDS);
+  gtk_orientable_set_orientation (GTK_ORIENTABLE (tb->hover_box),
+                                  use_cards ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL);
+  gtk_box_set_spacing (GTK_BOX (tb->hover_box), use_cards ? 8 : 4);
+
+  WnckWindow *active = wnck_screen_get_active_window (tb->screen);
+
+  for (guint i = 0; i < grp->windows->len; i++)
+    {
+      WnckWindow *win = WNCK_WINDOW (g_ptr_array_index (grp->windows, i));
+      const gchar *title = wnck_window_get_name (win);
+      const gchar *safe_title = (title != NULL && title[0] != '\0') ? title : "Window";
+
+      if (use_cards)
+        {
+          GtkWidget *card = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+          GtkStyleContext *cctx = gtk_widget_get_style_context (card);
+          gtk_style_context_add_class (cctx, "hover-thumb-card");
+          if (win == active)
+            gtk_style_context_add_class (cctx, "active");
+
+          /* Top row: [icon + title]  [x] */
+          GtkWidget *hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+          gtk_style_context_add_class (gtk_widget_get_style_context (hdr), "hover-thumb-hdr");
+
+          GtkWidget *title_btn = gtk_button_new ();
+          gtk_button_set_relief (GTK_BUTTON (title_btn), GTK_RELIEF_NONE);
+          gtk_style_context_add_class (gtk_widget_get_style_context (title_btn), "hover-thumb-title-btn");
+          gtk_widget_set_hexpand (title_btn, TRUE);
+
+          GtkWidget *tbox = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+          GdkPixbuf *mini = wnck_window_get_mini_icon (win);
+          if (mini != NULL)
+            {
+              GdkPixbuf *sc = gdk_pixbuf_scale_simple (mini, 16, 16, GDK_INTERP_BILINEAR);
+              if (sc != NULL)
+                {
+                  gtk_box_pack_start (GTK_BOX (tbox), gtk_image_new_from_pixbuf (sc), FALSE, FALSE, 0);
+                  g_object_unref (sc);
+                }
+            }
+
+          GtkWidget *lbl = gtk_label_new (safe_title);
+          gtk_style_context_add_class (gtk_widget_get_style_context (lbl), "hover-thumb-title");
+          gtk_label_set_ellipsize (GTK_LABEL (lbl), PANGO_ELLIPSIZE_END);
+          gtk_label_set_max_width_chars (GTK_LABEL (lbl), 26);
+          gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
+          gtk_box_pack_start (GTK_BOX (tbox), lbl, TRUE, TRUE, 0);
+          gtk_container_add (GTK_CONTAINER (title_btn), tbox);
+
+          g_object_set_data (G_OBJECT (title_btn), "taskbar", tb);
+          g_signal_connect (title_btn, "clicked", G_CALLBACK (on_hover_row_activate), win);
+          g_signal_connect (title_btn, "button-press-event", G_CALLBACK (on_hover_card_button_press), win);
+
+          GtkWidget *close_btn = gtk_button_new_with_label ("×");
+          gtk_button_set_relief (GTK_BUTTON (close_btn), GTK_RELIEF_NONE);
+          gtk_style_context_add_class (gtk_widget_get_style_context (close_btn), "hover-win-close");
+          g_object_set_data (G_OBJECT (close_btn), "taskbar", tb);
+          g_signal_connect (close_btn, "clicked", G_CALLBACK (on_hover_row_close), win);
+
+          gtk_box_pack_start (GTK_BOX (hdr), title_btn, TRUE, TRUE, 0);
+          gtk_box_pack_end (GTK_BOX (hdr), close_btn, FALSE, FALSE, 0);
+          gtk_box_pack_start (GTK_BOX (card), hdr, FALSE, FALSE, 0);
+
+          /* Live thumbnail preview body */
+          GtkWidget *thumb_btn = gtk_button_new ();
+          gtk_button_set_relief (GTK_BUTTON (thumb_btn), GTK_RELIEF_NONE);
+          gtk_style_context_add_class (gtk_widget_get_style_context (thumb_btn), "hover-thumb-btn");
+
+          cairo_surface_t *thumb = get_or_update_window_thumbnail (tb, win, THUMB_W, THUMB_H);
+          if (thumb != NULL)
+            {
+              gtk_container_add (GTK_CONTAINER (thumb_btn), gtk_image_new_from_surface (thumb));
+              cairo_surface_destroy (thumb);
+            }
+
+          g_object_set_data (G_OBJECT (thumb_btn), "taskbar", tb);
+          g_signal_connect (thumb_btn, "clicked", G_CALLBACK (on_hover_row_activate), win);
+          g_signal_connect (thumb_btn, "button-press-event", G_CALLBACK (on_hover_card_button_press), win);
+
+          gtk_box_pack_start (GTK_BOX (card), thumb_btn, FALSE, FALSE, 0);
+          gtk_box_pack_start (GTK_BOX (tb->hover_box), card, FALSE, FALSE, 0);
+        }
+      else
+        {
+          /* Overflow (>6 windows): compact Windows 11 vertical list */
+          GtkWidget *row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+          GtkStyleContext *rctx = gtk_widget_get_style_context (row);
+          gtk_style_context_add_class (rctx, "hover-win-row");
+          if (win == active)
+            gtk_style_context_add_class (rctx, "active");
+
+          GtkWidget *main_btn = gtk_button_new ();
+          gtk_button_set_relief (GTK_BUTTON (main_btn), GTK_RELIEF_NONE);
+          gtk_style_context_add_class (gtk_widget_get_style_context (main_btn), "hover-win-main");
+          gtk_widget_set_hexpand (main_btn, TRUE);
+
+          GtkWidget *inner = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+          GdkPixbuf *mini = wnck_window_get_mini_icon (win);
+          if (mini != NULL)
+            {
+              GdkPixbuf *sc = gdk_pixbuf_scale_simple (mini, 16, 16, GDK_INTERP_BILINEAR);
+              if (sc != NULL)
+                {
+                  gtk_box_pack_start (GTK_BOX (inner), gtk_image_new_from_pixbuf (sc), FALSE, FALSE, 0);
+                  g_object_unref (sc);
+                }
+            }
+
+          GtkWidget *lbl = gtk_label_new (safe_title);
+          gtk_style_context_add_class (gtk_widget_get_style_context (lbl), "hover-win-title");
+          gtk_label_set_ellipsize (GTK_LABEL (lbl), PANGO_ELLIPSIZE_END);
+          gtk_label_set_max_width_chars (GTK_LABEL (lbl), 30);
+          gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
+          gtk_box_pack_start (GTK_BOX (inner), lbl, TRUE, TRUE, 0);
+          gtk_container_add (GTK_CONTAINER (main_btn), inner);
+
+          g_object_set_data (G_OBJECT (main_btn), "taskbar", tb);
+          g_signal_connect (main_btn, "clicked", G_CALLBACK (on_hover_row_activate), win);
+          g_signal_connect (main_btn, "button-press-event", G_CALLBACK (on_hover_card_button_press), win);
+
+          GtkWidget *close_btn = gtk_button_new_with_label ("×");
+          gtk_button_set_relief (GTK_BUTTON (close_btn), GTK_RELIEF_NONE);
+          gtk_style_context_add_class (gtk_widget_get_style_context (close_btn), "hover-win-close");
+          g_object_set_data (G_OBJECT (close_btn), "taskbar", tb);
+          g_signal_connect (close_btn, "clicked", G_CALLBACK (on_hover_row_close), win);
+
+          gtk_box_pack_start (GTK_BOX (row), main_btn, TRUE, TRUE, 0);
+          gtk_box_pack_end (GTK_BOX (row), close_btn, FALSE, FALSE, 0);
+          gtk_box_pack_start (GTK_BOX (tb->hover_box), row, FALSE, FALSE, 0);
+        }
+    }
+
+  gtk_widget_show_all (tb->hover_box);
+
+  GtkRequisition nat;
+  gtk_widget_get_preferred_size (tb->hover_box, NULL, &nat);
+  gint pop_w = use_cards ? MAX (nat.width, THUMB_W + 24) : MAX (nat.width, 260);
+  gint pop_h = nat.height;
+  gtk_window_resize (GTK_WINDOW (tb->hover_win), pop_w, pop_h);
+
+  gint wx = 0, wy = 0, bx = 0, by = 0;
+  GtkAllocation balloc;
+  gtk_window_get_position (GTK_WINDOW (tb->window), &wx, &wy);
+  gtk_widget_get_allocation (grp->btn, &balloc);
+  gtk_widget_translate_coordinates (grp->btn, tb->window, 0, 0, &bx, &by);
+
+  GdkDisplay *display = gtk_widget_get_display (tb->window);
+  GdkWindow *gwin = gtk_widget_get_window (tb->window);
+  GdkRectangle mgeom = { 0, 0, 1920, 1080 };
+  if (display != NULL && gwin != NULL)
+    {
+      GdkMonitor *mon = gdk_display_get_monitor_at_window (display, gwin);
+      if (mon != NULL)
+        gdk_monitor_get_geometry (mon, &mgeom);
+    }
+
+  gint pop_x = wx + bx + (balloc.width / 2) - (pop_w / 2);
+  if (pop_x < mgeom.x + 8)
+    pop_x = mgeom.x + 8;
+  if (pop_x + pop_w > mgeom.x + mgeom.width - 8)
+    pop_x = mgeom.x + mgeom.width - pop_w - 8;
+
+  gint pop_y = wy - pop_h - 8;
+  if (pop_y < mgeom.y + 8)
+    pop_y = mgeom.y + 8;
+
+  gtk_window_move (GTK_WINDOW (tb->hover_win), pop_x, pop_y);
+  gtk_widget_show (tb->hover_win);
+
+  if (tb->hover_hide_id == 0)
+    tb->hover_hide_id = g_timeout_add (200, on_hover_poll_check, tb);
+}
+
+typedef struct {
+  Taskbar *tb;
+  gchar   *group_key;
+} HoverDelayData;
+
+static gboolean
+on_hover_show_timeout (gpointer user_data)
+{
+  HoverDelayData *d = user_data;
+  Taskbar *tb = d->tb;
+  tb->hover_show_id = 0;
+  AppGroup *grp = g_hash_table_lookup (tb->app_groups, d->group_key);
+  if (grp != NULL)
+    show_hover_preview (tb, grp);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+hover_delay_free (gpointer data)
+{
+  HoverDelayData *d = data;
+  g_free (d->group_key);
+  g_free (d);
+}
+
+static gboolean
+on_group_enter (GtkWidget *btn, GdkEventCrossing *ev, gpointer user_data)
 {
   (void) btn;
-  WnckWindow *win = WNCK_WINDOW (user_data);
-  if (wnck_window_is_active (win) && !wnck_window_is_minimized (win))
-    wnck_window_minimize (win);
+  if (ev->detail == GDK_NOTIFY_INFERIOR)
+    return FALSE;
+  AppGroup *grp = user_data;
+  Taskbar *tb = grp->tb;
+
+  if (tb->hover_show_id != 0)
+    {
+      g_source_remove (tb->hover_show_id);
+      tb->hover_show_id = 0;
+    }
+
+  if (any_other_flyout_visible (tb))
+    return FALSE;
+
+  if (tb->hover_win != NULL && gtk_widget_get_visible (tb->hover_win))
+    {
+      if (tb->hover_group != grp)
+        show_hover_preview (tb, grp);
+      return FALSE;
+    }
+
+  HoverDelayData *d = g_new0 (HoverDelayData, 1);
+  d->tb = tb;
+  d->group_key = g_strdup (grp->group_key);
+  tb->hover_show_id = g_timeout_add_full (G_PRIORITY_DEFAULT, 170,
+                                          on_hover_show_timeout, d, hover_delay_free);
+  return FALSE;
+}
+
+static gboolean
+on_group_leave (GtkWidget *btn, GdkEventCrossing *ev, gpointer user_data)
+{
+  (void) btn;
+  if (ev->detail == GDK_NOTIFY_INFERIOR)
+    return FALSE;
+  AppGroup *grp = user_data;
+  Taskbar *tb = grp->tb;
+  if (tb->hover_show_id != 0)
+    {
+      g_source_remove (tb->hover_show_id);
+      tb->hover_show_id = 0;
+    }
+  return FALSE;
+}
+
+static void
+on_group_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  AppGroup *grp = user_data;
+  if (grp == NULL || grp->windows->len == 0)
+    return;
+
+  Taskbar *tb = grp->tb;
+  guint32 ts = gtk_get_current_event_time ();
+
+  if (grp->windows->len == 1)
+    {
+      WnckWindow *win = WNCK_WINDOW (g_ptr_array_index (grp->windows, 0));
+      hide_hover_preview (tb);
+      if (wnck_window_is_active (win) && !wnck_window_is_minimized (win))
+        wnck_window_minimize (win);
+      else
+        wnck_window_activate (win, ts);
+      return;
+    }
+
+  /* Multi-window group: cycle to next window and keep the hover list visible */
+  WnckWindow *active = wnck_screen_get_active_window (tb->screen);
+  gint active_idx = -1;
+  for (guint i = 0; i < grp->windows->len; i++)
+    {
+      if (g_ptr_array_index (grp->windows, i) == active)
+        {
+          active_idx = (gint) i;
+          break;
+        }
+    }
+  guint next_idx = (active_idx >= 0) ? ((guint) (active_idx + 1) % grp->windows->len) : 0;
+  WnckWindow *target = WNCK_WINDOW (g_ptr_array_index (grp->windows, next_idx));
+  wnck_window_activate (target, ts);
+  show_hover_preview (tb, grp);
+}
+
+static void
+update_group_visual (AppGroup *grp)
+{
+  if (grp == NULL || grp->btn == NULL)
+    return;
+  GtkStyleContext *ctx = gtk_widget_get_style_context (grp->btn);
+  if (grp->windows->len > 1)
+    gtk_style_context_add_class (ctx, "multi");
   else
-    wnck_window_activate (win, gtk_get_current_event_time ());
+    gtk_style_context_remove_class (ctx, "multi");
 }
 
 static void
@@ -612,11 +1700,21 @@ update_active_highlight (Taskbar *tb)
   GHashTableIter iter;
   gpointer key, val;
 
-  g_hash_table_iter_init (&iter, tb->app_buttons);
+  g_hash_table_iter_init (&iter, tb->app_groups);
   while (g_hash_table_iter_next (&iter, &key, &val))
     {
-      GtkStyleContext *ctx = gtk_widget_get_style_context (GTK_WIDGET (val));
-      if (key == active)
+      AppGroup *grp = val;
+      gboolean is_active = FALSE;
+      for (guint i = 0; i < grp->windows->len; i++)
+        {
+          if (g_ptr_array_index (grp->windows, i) == active)
+            {
+              is_active = TRUE;
+              break;
+            }
+        }
+      GtkStyleContext *ctx = gtk_widget_get_style_context (grp->btn);
+      if (is_active)
         gtk_style_context_add_class (ctx, "active");
       else
         gtk_style_context_remove_class (ctx, "active");
@@ -632,6 +1730,25 @@ should_show_window (WnckWindow *win)
 }
 
 static void
+place_group_at_pinned_slot (Taskbar *tb, AppGroup *grp)
+{
+  if (tb == NULL || grp == NULL || grp->btn == NULL || grp->desktop_id == NULL)
+    return;
+  GtkWidget *pbtn = g_hash_table_lookup (tb->pinned_buttons, grp->desktop_id);
+  if (pbtn == NULL)
+    return;
+
+  gint ppos = -1, gpos = -1;
+  gtk_container_child_get (GTK_CONTAINER (tb->apps_box), pbtn, "position", &ppos, NULL);
+  gtk_container_child_get (GTK_CONTAINER (tb->apps_box), grp->btn, "position", &gpos, NULL);
+  if (ppos >= 0 && gpos != ppos - 1)
+    {
+      gint target = (gpos >= 0 && gpos < ppos) ? (ppos - 1) : ppos;
+      gtk_box_reorder_child (GTK_BOX (tb->apps_box), grp->btn, target);
+    }
+}
+
+static void
 sync_pinned_visibility (Taskbar *tb)
 {
   GHashTableIter piter;
@@ -643,14 +1760,13 @@ sync_pinned_visibility (Taskbar *tb)
       GtkWidget *pbtn = GTK_WIDGET (pval);
       gboolean running = FALSE;
 
-      GHashTableIter aiter;
-      gpointer akey, aval;
-      g_hash_table_iter_init (&aiter, tb->app_buttons);
-      while (g_hash_table_iter_next (&aiter, &akey, &aval))
+      GHashTableIter giter;
+      gpointer gkey, gval;
+      g_hash_table_iter_init (&giter, tb->app_groups);
+      while (g_hash_table_iter_next (&giter, &gkey, &gval))
         {
-          GtkWidget *abtn = GTK_WIDGET (aval);
-          const gchar *aid = g_object_get_data (G_OBJECT (abtn), "desktop-id");
-          if (aid != NULL && g_strcmp0 (aid, pid) == 0)
+          AppGroup *grp = gval;
+          if (grp->desktop_id != NULL && g_strcmp0 (grp->desktop_id, pid) == 0)
             {
               running = TRUE;
               break;
@@ -669,25 +1785,49 @@ on_window_opened (WnckScreen *screen, WnckWindow *win, gpointer user_data)
 {
   (void) screen;
   Taskbar *tb = user_data;
-  if (!should_show_window (win) || g_hash_table_contains (tb->app_buttons, win))
+  if (!should_show_window (win) || g_hash_table_contains (tb->win_to_group, win))
     return;
+
+  gchar *desktop_id = guess_desktop_id_for_window (win);
+  gchar *group_key = compute_window_group_key (win, desktop_id);
+
+  AppGroup *existing = g_hash_table_lookup (tb->app_groups, group_key);
+  if (existing != NULL)
+    {
+      g_ptr_array_add (existing->windows, win);
+      g_hash_table_insert (tb->win_to_group, win, existing);
+      update_group_visual (existing);
+      update_active_highlight (tb);
+      if (tb->hover_group == existing && tb->hover_win != NULL && gtk_widget_get_visible (tb->hover_win))
+        show_hover_preview (tb, existing);
+      g_free (group_key);
+      g_free (desktop_id);
+      return;
+    }
+
+  AppGroup *grp = g_new0 (AppGroup, 1);
+  grp->tb = tb;
+  grp->group_key = group_key;
+  grp->desktop_id = desktop_id;
+  grp->windows = g_ptr_array_new ();
+  g_ptr_array_add (grp->windows, win);
 
   GtkWidget *btn = gtk_button_new ();
   GtkStyleContext *ctx = gtk_widget_get_style_context (btn);
   gtk_style_context_add_class (ctx, "tb-btn");
   gtk_style_context_add_class (ctx, "running");
   gtk_button_set_relief (GTK_BUTTON (btn), GTK_RELIEF_NONE);
-  gtk_widget_set_tooltip_text (btn, wnck_window_get_name (win));
+  gtk_widget_set_has_tooltip (btn, FALSE);
+  gtk_widget_add_events (btn, GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK);
 
   GtkWidget *vbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
   gtk_widget_set_halign (vbox, GTK_ALIGN_CENTER);
   gtk_widget_set_valign (vbox, GTK_ALIGN_CENTER);
 
-  gchar *desktop_id = guess_desktop_id_for_window (win);
   GdkPixbuf *scaled = NULL;
   GtkWidget *img = NULL;
 
-  /* Prefer the .desktop Icon= image (shows Chrome profile avatars automatically) */
+  /* 1. Use explicit custom PNG from .desktop if present (e.g. ebisa.png, noni.png) */
   if (desktop_id != NULL)
     {
       GAppInfo *info = find_app_info_by_id (desktop_id);
@@ -706,7 +1846,26 @@ on_window_opened (WnckScreen *screen, WnckWindow *win, gpointer user_data)
             }
           if (scaled != NULL)
             img = gtk_image_new_from_pixbuf (scaled);
-          else if (gicon != NULL)
+          g_object_unref (info);
+        }
+    }
+
+  /* 2. Dynamically badge any Chrome profile without a custom PNG (kai, rice, future profiles) */
+  if (img == NULL)
+    {
+      scaled = build_chrome_profile_badge_pixbuf (win);
+      if (scaled != NULL)
+        img = gtk_image_new_from_pixbuf (scaled);
+    }
+
+  /* 3. Standard themed icon from .desktop */
+  if (img == NULL && desktop_id != NULL)
+    {
+      GAppInfo *info = find_app_info_by_id (desktop_id);
+      if (info != NULL)
+        {
+          GIcon *gicon = g_app_info_get_icon (info);
+          if (gicon != NULL)
             {
               img = gtk_image_new_from_gicon (gicon, GTK_ICON_SIZE_DND);
               gtk_image_set_pixel_size (GTK_IMAGE (img), APP_ICON_SZ);
@@ -715,6 +1874,7 @@ on_window_opened (WnckScreen *screen, WnckWindow *win, gpointer user_data)
         }
     }
 
+  /* 4. Fallback to raw window icon */
   if (img == NULL)
     {
       GdkPixbuf *raw = wnck_window_get_icon (win);
@@ -737,12 +1897,15 @@ on_window_opened (WnckScreen *screen, WnckWindow *win, gpointer user_data)
   gtk_box_pack_start (GTK_BOX (vbox), ind, FALSE, FALSE, 0);
 
   gtk_container_add (GTK_CONTAINER (btn), vbox);
-  g_object_set_data (G_OBJECT (btn), "wnck-window", win);
+  grp->btn = btn;
+  g_object_set_data (G_OBJECT (btn), "app-group", grp);
   if (desktop_id != NULL)
-    g_object_set_data_full (G_OBJECT (btn), "desktop-id", desktop_id, g_free);
+    g_object_set_data_full (G_OBJECT (btn), "desktop-id", g_strdup (desktop_id), g_free);
 
-  g_signal_connect (btn, "clicked", G_CALLBACK (on_app_clicked), win);
+  g_signal_connect (btn, "clicked", G_CALLBACK (on_group_clicked), grp);
   g_signal_connect (btn, "button-press-event", G_CALLBACK (on_taskbar_btn_press), tb);
+  g_signal_connect (btn, "enter-notify-event", G_CALLBACK (on_group_enter), grp);
+  g_signal_connect (btn, "leave-notify-event", G_CALLBACK (on_group_leave), grp);
 
   attach_dnd (btn, tb, scaled);
   if (scaled != NULL)
@@ -750,7 +1913,10 @@ on_window_opened (WnckScreen *screen, WnckWindow *win, gpointer user_data)
 
   gtk_box_pack_start (GTK_BOX (tb->apps_box), btn, FALSE, FALSE, 2);
   gtk_widget_show_all (btn);
-  g_hash_table_insert (tb->app_buttons, win, btn);
+  g_hash_table_insert (tb->app_groups, g_strdup (grp->group_key), grp);
+  g_hash_table_insert (tb->win_to_group, win, grp);
+  place_group_at_pinned_slot (tb, grp);
+  update_group_visual (grp);
   sync_pinned_visibility (tb);
   update_active_highlight (tb);
 }
@@ -760,12 +1926,28 @@ on_window_closed (WnckScreen *screen, WnckWindow *win, gpointer user_data)
 {
   (void) screen;
   Taskbar *tb = user_data;
-  GtkWidget *btn = g_hash_table_lookup (tb->app_buttons, win);
-  if (btn != NULL)
+  AppGroup *grp = g_hash_table_lookup (tb->win_to_group, win);
+  if (grp == NULL)
+    return;
+
+  g_hash_table_remove (tb->win_to_group, win);
+  g_hash_table_remove (tb->thumb_cache, win);
+  g_ptr_array_remove (grp->windows, win);
+
+  if (grp->windows->len == 0)
     {
-      gtk_widget_destroy (btn);
-      g_hash_table_remove (tb->app_buttons, win);
+      if (tb->hover_group == grp)
+        hide_hover_preview (tb);
+      gtk_widget_destroy (grp->btn);
+      g_hash_table_remove (tb->app_groups, grp->group_key);
       sync_pinned_visibility (tb);
+    }
+  else
+    {
+      update_group_visual (grp);
+      update_active_highlight (tb);
+      if (tb->hover_group == grp && tb->hover_win != NULL && gtk_widget_get_visible (tb->hover_win))
+        show_hover_preview (tb, grp);
     }
 }
 
@@ -773,8 +1955,134 @@ static void
 on_active_window_changed (WnckScreen *screen, WnckWindow *prev, gpointer user_data)
 {
   (void) screen;
+  Taskbar *tb = user_data;
+  if (prev != NULL && !wnck_window_is_minimized (prev))
+    cache_window_thumbnail (tb, prev);
+  update_active_highlight (tb);
+  if (any_other_flyout_visible (tb))
+    hide_hover_preview (tb);
+}
+
+static void
+hide_stale_tooltips (Taskbar *tb)
+{
+  (void) tb;
+  GList *toplevels = gtk_window_list_toplevels ();
+  for (GList *l = toplevels; l != NULL; l = l->next)
+    {
+      GtkWidget *w = GTK_WIDGET (l->data);
+      if (!GTK_IS_WINDOW (w) || !gtk_widget_get_visible (w))
+        continue;
+      if (gtk_window_get_window_type (GTK_WINDOW (w)) != GTK_WINDOW_POPUP)
+        continue;
+      if (gtk_window_get_type_hint (GTK_WINDOW (w)) == GDK_WINDOW_TYPE_HINT_TOOLTIP ||
+          gtk_style_context_has_class (gtk_widget_get_style_context (w), "tooltip") ||
+          g_strcmp0 (gtk_widget_get_name (w), "gtk-tooltip") == 0)
+        {
+          gtk_widget_hide (w);
+        }
+    }
+  g_list_free (toplevels);
+}
+
+static gboolean
+on_bar_dismiss_tooltips (GtkWidget *widget, GdkEvent *event, gpointer user_data)
+{
+  (void) widget;
+  (void) event;
+  hide_stale_tooltips ((Taskbar *) user_data);
+  return FALSE;
+}
+
+static void
+on_active_window_dismiss_tooltips (WnckScreen *screen, WnckWindow *prev, gpointer user_data)
+{
+  (void) screen;
   (void) prev;
-  update_active_highlight ((Taskbar *) user_data);
+  hide_stale_tooltips ((Taskbar *) user_data);
+}
+
+static gboolean
+on_tooltip_guard (GtkWidget  *widget,
+                  gint        x,
+                  gint        y,
+                  gboolean    keyboard,
+                  GtkTooltip *tooltip,
+                  gpointer    user_data)
+{
+  (void) x;
+  (void) y;
+  (void) keyboard;
+  (void) tooltip;
+  Taskbar *tb = user_data;
+
+  if (tb == NULL || tb->window == NULL || !gtk_widget_get_visible (tb->window))
+    {
+      g_signal_stop_emission_by_name (widget, "query-tooltip");
+      return FALSE;
+    }
+
+  if ((tb->start_menu != NULL && gtk_widget_get_visible (tb->start_menu)) ||
+      (tb->task_view_win != NULL && gtk_widget_get_visible (tb->task_view_win)) ||
+      (tb->notif_win != NULL && gtk_widget_get_visible (tb->notif_win)) ||
+      (tb->kbd_win != NULL && gtk_widget_get_visible (tb->kbd_win)) ||
+      (tb->hover_win != NULL && gtk_widget_get_visible (tb->hover_win)))
+    {
+      g_signal_stop_emission_by_name (widget, "query-tooltip");
+      return FALSE;
+    }
+
+  if (tb->screen != NULL)
+    {
+      WnckWindow *active = wnck_screen_get_active_window (tb->screen);
+      if (active != NULL && wnck_window_is_fullscreen (active))
+        {
+          g_signal_stop_emission_by_name (widget, "query-tooltip");
+          return FALSE;
+        }
+    }
+
+  GdkDisplay *display = gtk_widget_get_display (tb->window);
+  GdkSeat *seat = display != NULL ? gdk_display_get_default_seat (display) : NULL;
+  GdkDevice *pointer = seat != NULL ? gdk_seat_get_pointer (seat) : NULL;
+  if (pointer != NULL)
+    {
+      gint px = 0, py = 0, wx = 0, wy = 0;
+      GtkAllocation alloc;
+      gdk_device_get_position (pointer, NULL, &px, &py);
+      gtk_window_get_position (GTK_WINDOW (tb->window), &wx, &wy);
+      gtk_widget_get_allocation (tb->window, &alloc);
+      if (px < wx || px >= wx + alloc.width || py < wy || py >= wy + alloc.height)
+        {
+          g_signal_stop_emission_by_name (widget, "query-tooltip");
+          return FALSE;
+        }
+    }
+
+  return FALSE;
+}
+
+static void
+attach_tooltip_guard_recursive (GtkWidget *widget, gpointer user_data)
+{
+  if (widget == NULL)
+    return;
+  if (!GPOINTER_TO_INT (g_object_get_data (G_OBJECT (widget), "qs-tt-guard")))
+    {
+      g_object_set_data (G_OBJECT (widget), "qs-tt-guard", GINT_TO_POINTER (1));
+      g_signal_connect (widget, "query-tooltip", G_CALLBACK (on_tooltip_guard), user_data);
+      if (GTK_IS_BUTTON (widget))
+        g_signal_connect (widget, "button-press-event", G_CALLBACK (on_bar_dismiss_tooltips), user_data);
+    }
+  if (GTK_IS_CONTAINER (widget))
+    gtk_container_foreach (GTK_CONTAINER (widget), attach_tooltip_guard_recursive, user_data);
+}
+
+static void
+on_apps_box_child_added (GtkContainer *container, GtkWidget *widget, gpointer user_data)
+{
+  (void) container;
+  attach_tooltip_guard_recursive (widget, user_data);
 }
 
 /* ---------- Keyboard Layout Switcher ---------- */
@@ -1853,7 +3161,7 @@ static void
 on_qs_clicked (GtkButton *btn, gpointer user_data)
 {
   (void) btn;
-  (void) user_data;
+  hide_stale_tooltips ((Taskbar *) user_data);
   g_spawn_command_line_async ("xfce4-panel --plugin-event=win11-quicksettings:toggle", NULL);
 }
 
@@ -2108,17 +3416,215 @@ on_show_desktop_clicked (GtkButton *btn, gpointer user_data)
 }
 
 static void
+hide_task_view (Taskbar *tb)
+{
+  if (tb == NULL)
+    return;
+  if (tb->tv_refresh_id != 0)
+    {
+      g_source_remove (tb->tv_refresh_id);
+      tb->tv_refresh_id = 0;
+    }
+  if (tb->task_view_win != NULL)
+    gtk_widget_hide (tb->task_view_win);
+}
+
+static cairo_surface_t *
+ensure_tv_wallpaper (Taskbar *tb)
+{
+  gint sf = get_taskbar_scale (tb);
+  gint pw = TV_WS_W * sf;
+  gint ph = TV_WS_H * sf;
+
+  if (tb->tv_wallpaper != NULL &&
+      cairo_image_surface_get_width (tb->tv_wallpaper) == pw &&
+      cairo_image_surface_get_height (tb->tv_wallpaper) == ph)
+    return tb->tv_wallpaper;
+
+  if (tb->tv_wallpaper != NULL)
+    {
+      cairo_surface_destroy (tb->tv_wallpaper);
+      tb->tv_wallpaper = NULL;
+    }
+
+  const gchar *paths[] = {
+    "/usr/share/backgrounds/kali/win11-bloom-dark-4k.jpg",
+    "/usr/share/backgrounds/kali/win11-bloom-dark.jpg",
+    NULL
+  };
+  for (int i = 0; paths[i] != NULL; i++)
+    {
+      if (g_file_test (paths[i], G_FILE_TEST_IS_REGULAR))
+        {
+          GdkPixbuf *pix = gdk_pixbuf_new_from_file_at_scale (paths[i], pw * 2, ph * 2, FALSE, NULL);
+          if (pix != NULL)
+            {
+              gint iw = gdk_pixbuf_get_width (pix);
+              gint ih = gdk_pixbuf_get_height (pix);
+              cairo_surface_t *tmp = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, iw, ih);
+              cairo_t *tcr = cairo_create (tmp);
+              gdk_cairo_set_source_pixbuf (tcr, pix, 0.0, 0.0);
+              cairo_paint (tcr);
+              cairo_destroy (tcr);
+              g_object_unref (pix);
+
+              tb->tv_wallpaper = scale_surface_crisp (tmp, iw, ih, pw, ph);
+              cairo_surface_destroy (tmp);
+              if (tb->tv_wallpaper != NULL)
+                break;
+            }
+        }
+    }
+  return tb->tv_wallpaper;
+}
+
+static cairo_surface_t *
+build_workspace_preview_surface (Taskbar *tb, WnckWorkspace *ws, const GdkRectangle *geom)
+{
+  gint sf = get_taskbar_scale (tb);
+  gint pw = TV_WS_W * sf;
+  gint ph = TV_WS_H * sf;
+  double rad = 7.0 * (double) sf;
+
+  cairo_surface_t *surf = cairo_image_surface_create (CAIRO_FORMAT_ARGB32, pw, ph);
+  cairo_t *cr = cairo_create (surf);
+
+  cairo_rounded_rect (cr, 0.0, 0.0, (double) pw, (double) ph, rad);
+  cairo_clip (cr);
+
+  cairo_surface_t *wp = ensure_tv_wallpaper (tb);
+  if (wp != NULL)
+    {
+      cairo_set_source_surface (cr, wp, 0.0, 0.0);
+      cairo_paint (cr);
+    }
+  else
+    {
+      cairo_pattern_t *grad = cairo_pattern_create_linear (0.0, 0.0, (double) pw, (double) ph);
+      cairo_pattern_add_color_stop_rgb (grad, 0.0, 0.07, 0.14, 0.28);
+      cairo_pattern_add_color_stop_rgb (grad, 1.0, 0.16, 0.26, 0.46);
+      cairo_set_source (cr, grad);
+      cairo_paint (cr);
+      cairo_pattern_destroy (grad);
+    }
+
+  double sx = (geom->width > 0) ? ((double) pw / (double) geom->width) : 0.1;
+  double sy = (geom->height > 0) ? ((double) ph / (double) geom->height) : 0.1;
+
+  for (GList *l = wnck_screen_get_windows_stacked (tb->screen); l != NULL; l = l->next)
+    {
+      WnckWindow *win = WNCK_WINDOW (l->data);
+      if (!should_show_window (win) || wnck_window_is_minimized (win))
+        continue;
+      WnckWorkspace *wws = wnck_window_get_workspace (win);
+      if (wws != ws && !wnck_window_is_pinned (win))
+        continue;
+
+      int wx = 0, wy = 0, ww = 0, wh = 0;
+      wnck_window_get_geometry (win, &wx, &wy, &ww, &wh);
+      gint rx = (gint) ((double) (wx - geom->x) * sx);
+      gint ry = (gint) ((double) (wy - geom->y) * sy);
+      gint rw = (gint) ((double) ww * sx + 0.5);
+      gint rh = (gint) ((double) wh * sy + 0.5);
+      if (rw < 8 * sf || rh < 8 * sf)
+        continue;
+
+      double wrad = 3.0 * (double) sf;
+      cairo_rounded_rect (cr, rx + sf, ry + 2 * sf, (double) rw, (double) rh, wrad);
+      cairo_set_source_rgba (cr, 0.0, 0.0, 0.0, 0.42);
+      cairo_fill (cr);
+
+      cairo_save (cr);
+      cairo_rounded_rect (cr, (double) rx, (double) ry, (double) rw, (double) rh, wrad);
+      cairo_clip (cr);
+
+      cairo_surface_t *cached = g_hash_table_lookup (tb->thumb_cache, win);
+      if (cached != NULL && rw >= 14 * sf && rh >= 12 * sf)
+        {
+          gint cw = cairo_image_surface_get_width (cached);
+          gint ch = cairo_image_surface_get_height (cached);
+          cairo_surface_t *sc = scale_surface_crisp (cached, cw, ch, rw, rh);
+          if (sc != NULL)
+            {
+              cairo_set_source_surface (cr, sc, (double) rx, (double) ry);
+              cairo_paint (cr);
+              cairo_surface_destroy (sc);
+            }
+        }
+      else
+        {
+          cairo_set_source_rgba (cr, 0.16, 0.18, 0.24, 0.94);
+          cairo_paint (cr);
+          GdkPixbuf *icon = wnck_window_get_mini_icon (win);
+          if (icon != NULL && rw >= 16 * sf && rh >= 16 * sf)
+            {
+              gint isz = 14 * sf;
+              GdkPixbuf *sc = gdk_pixbuf_scale_simple (icon, isz, isz, GDK_INTERP_HYPER);
+              if (sc != NULL)
+                {
+                  gdk_cairo_set_source_pixbuf (cr, sc, rx + (rw - isz) / 2, ry + (rh - isz) / 2);
+                  cairo_paint (cr);
+                  g_object_unref (sc);
+                }
+            }
+        }
+      cairo_restore (cr);
+
+      cairo_rounded_rect (cr, rx + 0.5 * sf, ry + 0.5 * sf,
+                          MAX ((double) sf, (double) rw - (double) sf),
+                          MAX ((double) sf, (double) rh - (double) sf), wrad);
+      cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, 0.28);
+      cairo_set_line_width (cr, 0.9 * (double) sf);
+      cairo_stroke (cr);
+    }
+
+  cairo_rounded_rect (cr, 0.5 * sf, 0.5 * sf, (double) pw - (double) sf, (double) ph - (double) sf, rad);
+  cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, 0.18);
+  cairo_set_line_width (cr, (double) sf);
+  cairo_stroke (cr);
+  cairo_destroy (cr);
+
+  cairo_surface_set_device_scale (surf, (double) sf, (double) sf);
+  return surf;
+}
+
+static gboolean
+on_tv_refresh_timeout (gpointer user_data)
+{
+  Taskbar *tb = user_data;
+  tb->tv_refresh_id = 0;
+  if (tb->task_view_win != NULL && gtk_widget_get_visible (tb->task_view_win))
+    rebuild_task_view (tb, tb->tv_selected_ws);
+  return G_SOURCE_REMOVE;
+}
+
+static void
+schedule_tv_rebuild (Taskbar *tb, gint target_ws, guint delay_ms)
+{
+  if (tb == NULL)
+    return;
+  tb->tv_selected_ws = target_ws;
+  if (tb->tv_refresh_id != 0)
+    g_source_remove (tb->tv_refresh_id);
+  tb->tv_refresh_id = g_timeout_add (delay_ms, on_tv_refresh_timeout, tb);
+}
+
+static void
 on_tv_window_clicked (GtkButton *btn, gpointer user_data)
 {
   Taskbar *tb = g_object_get_data (G_OBJECT (btn), "taskbar");
   WnckWindow *win = WNCK_WINDOW (user_data);
-  if (tb != NULL && tb->task_view_win != NULL)
-    gtk_widget_hide (tb->task_view_win);
+  if (tb != NULL)
+    hide_task_view (tb);
 
-  WnckWorkspace *ws = wnck_window_get_workspace (win);
-  if (ws != NULL)
-    wnck_workspace_activate (ws, gtk_get_current_event_time ());
-  wnck_window_activate (win, gtk_get_current_event_time ());
+  if (tb != NULL && g_hash_table_contains (tb->win_to_group, win))
+    {
+      guint32 ts = gtk_get_current_event_time ();
+      WnckWorkspace *ws = wnck_window_get_workspace (win);
+      if (ws != NULL)
+        wnck_workspace_activate (ws, ts);
+      wnck_window_activate (win, ts);
+    }
 }
 
 static void
@@ -2126,19 +3632,465 @@ on_tv_close_clicked (GtkButton *btn, gpointer user_data)
 {
   Taskbar *tb = g_object_get_data (G_OBJECT (btn), "taskbar");
   WnckWindow *win = WNCK_WINDOW (user_data);
-  wnck_window_close (win, gtk_get_current_event_time ());
-  if (tb != NULL && tb->task_view_win != NULL)
-    gtk_widget_hide (tb->task_view_win);
+  if (tb != NULL && g_hash_table_contains (tb->win_to_group, win))
+    {
+      wnck_window_close (win, gtk_get_current_event_time ());
+      schedule_tv_rebuild (tb, tb->tv_selected_ws, 180);
+    }
+}
+
+static gboolean
+on_tv_card_button_press (GtkWidget *widget, GdkEventButton *ev, gpointer user_data)
+{
+  if (ev->button != GDK_BUTTON_MIDDLE)
+    return FALSE;
+  Taskbar *tb = g_object_get_data (G_OBJECT (widget), "taskbar");
+  WnckWindow *win = WNCK_WINDOW (user_data);
+  if (tb != NULL && g_hash_table_contains (tb->win_to_group, win))
+    {
+      wnck_window_close (win, ev->time);
+      schedule_tv_rebuild (tb, tb->tv_selected_ws, 180);
+    }
+  return TRUE;
+}
+
+static void
+populate_tv_windows (Taskbar *tb, gint ws_num)
+{
+  if (tb == NULL || tb->tv_windows_box == NULL)
+    return;
+
+  gtk_container_foreach (GTK_CONTAINER (tb->tv_windows_box), destroy_child_widget, NULL);
+
+  wnck_screen_force_update (tb->screen);
+  WnckWorkspace *target_ws = wnck_screen_get_workspace (tb->screen, ws_num);
+  if (target_ws == NULL)
+    target_ws = wnck_screen_get_active_workspace (tb->screen);
+  WnckWindow *active = wnck_screen_get_active_window (tb->screen);
+
+  GPtrArray *ws_wins = g_ptr_array_new ();
+  for (GList *l = wnck_screen_get_windows (tb->screen); l != NULL; l = l->next)
+    {
+      WnckWindow *win = WNCK_WINDOW (l->data);
+      if (!should_show_window (win))
+        continue;
+      WnckWorkspace *wws = wnck_window_get_workspace (win);
+      if (target_ws != NULL && wws != target_ws && !wnck_window_is_pinned (win))
+        continue;
+      g_ptr_array_add (ws_wins, win);
+    }
+
+  if (ws_wins->len == 0)
+    {
+      gchar *msg = g_strdup_printf ("No open windows on Desktop %d", ws_num + 1);
+      GtkWidget *empty = gtk_label_new (msg);
+      g_free (msg);
+      gtk_style_context_add_class (gtk_widget_get_style_context (empty), "tv-empty-label");
+      gtk_widget_set_halign (empty, GTK_ALIGN_CENTER);
+      gtk_widget_set_valign (empty, GTK_ALIGN_CENTER);
+      gtk_box_pack_start (GTK_BOX (tb->tv_windows_box), empty, TRUE, TRUE, 0);
+    }
+  else
+    {
+      const guint per_row = 4;
+      GtkWidget *row_box = NULL;
+
+      for (guint i = 0; i < ws_wins->len; i++)
+        {
+          if (i % per_row == 0)
+            {
+              row_box = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 18);
+              gtk_widget_set_halign (row_box, GTK_ALIGN_CENTER);
+              gtk_box_pack_start (GTK_BOX (tb->tv_windows_box), row_box, FALSE, FALSE, 0);
+            }
+
+          WnckWindow *win = WNCK_WINDOW (g_ptr_array_index (ws_wins, i));
+          const gchar *title = wnck_window_get_name (win);
+          const gchar *safe_title = (title != NULL && title[0] != '\0') ? title : "Window";
+
+          GtkWidget *card = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
+          GtkStyleContext *cctx = gtk_widget_get_style_context (card);
+          gtk_style_context_add_class (cctx, "tv-win-card");
+          if (win == active)
+            gtk_style_context_add_class (cctx, "active");
+
+          /* Header row: icon + title + X close */
+          GtkWidget *hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+          gtk_style_context_add_class (gtk_widget_get_style_context (hdr), "tv-win-hdr");
+
+          GtkWidget *title_btn = gtk_button_new ();
+          gtk_button_set_relief (GTK_BUTTON (title_btn), GTK_RELIEF_NONE);
+          gtk_style_context_add_class (gtk_widget_get_style_context (title_btn), "hover-thumb-title-btn");
+          gtk_widget_set_hexpand (title_btn, TRUE);
+
+          GtkWidget *tbox = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+          GdkPixbuf *mini = wnck_window_get_mini_icon (win);
+          if (mini != NULL)
+            {
+              GdkPixbuf *sc = gdk_pixbuf_scale_simple (mini, 18, 18, GDK_INTERP_BILINEAR);
+              if (sc != NULL)
+                {
+                  gtk_box_pack_start (GTK_BOX (tbox), gtk_image_new_from_pixbuf (sc), FALSE, FALSE, 0);
+                  g_object_unref (sc);
+                }
+            }
+
+          GtkWidget *lbl = gtk_label_new (safe_title);
+          gtk_style_context_add_class (gtk_widget_get_style_context (lbl), "tv-win-title");
+          gtk_label_set_ellipsize (GTK_LABEL (lbl), PANGO_ELLIPSIZE_END);
+          gtk_label_set_max_width_chars (GTK_LABEL (lbl), 26);
+          gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
+          gtk_box_pack_start (GTK_BOX (tbox), lbl, TRUE, TRUE, 0);
+          gtk_container_add (GTK_CONTAINER (title_btn), tbox);
+
+          g_object_set_data (G_OBJECT (title_btn), "taskbar", tb);
+          g_signal_connect (title_btn, "clicked", G_CALLBACK (on_tv_window_clicked), win);
+          g_signal_connect (title_btn, "button-press-event", G_CALLBACK (on_tv_card_button_press), win);
+
+          GtkWidget *close_btn = gtk_button_new_with_label ("×");
+          gtk_button_set_relief (GTK_BUTTON (close_btn), GTK_RELIEF_NONE);
+          gtk_style_context_add_class (gtk_widget_get_style_context (close_btn), "hover-win-close");
+          g_object_set_data (G_OBJECT (close_btn), "taskbar", tb);
+          g_signal_connect (close_btn, "clicked", G_CALLBACK (on_tv_close_clicked), win);
+
+          gtk_box_pack_start (GTK_BOX (hdr), title_btn, TRUE, TRUE, 0);
+          gtk_box_pack_end (GTK_BOX (hdr), close_btn, FALSE, FALSE, 0);
+          gtk_box_pack_start (GTK_BOX (card), hdr, FALSE, FALSE, 0);
+
+          /* Live thumbnail preview body */
+          GtkWidget *thumb_btn = gtk_button_new ();
+          gtk_button_set_relief (GTK_BUTTON (thumb_btn), GTK_RELIEF_NONE);
+          gtk_style_context_add_class (gtk_widget_get_style_context (thumb_btn), "hover-thumb-btn");
+
+          cairo_surface_t *thumb = get_or_update_window_thumbnail (tb, win, TV_THUMB_W, TV_THUMB_H);
+          if (thumb != NULL)
+            {
+              gtk_container_add (GTK_CONTAINER (thumb_btn), gtk_image_new_from_surface (thumb));
+              cairo_surface_destroy (thumb);
+            }
+
+          g_object_set_data (G_OBJECT (thumb_btn), "taskbar", tb);
+          g_signal_connect (thumb_btn, "clicked", G_CALLBACK (on_tv_window_clicked), win);
+          g_signal_connect (thumb_btn, "button-press-event", G_CALLBACK (on_tv_card_button_press), win);
+
+          gtk_box_pack_start (GTK_BOX (card), thumb_btn, FALSE, FALSE, 0);
+          gtk_box_pack_start (GTK_BOX (row_box), card, FALSE, FALSE, 0);
+        }
+    }
+
+  g_ptr_array_free (ws_wins, TRUE);
+  gtk_widget_show_all (tb->tv_windows_box);
+}
+
+static void
+update_tv_ws_preview_highlight (Taskbar *tb)
+{
+  if (tb == NULL || tb->tv_ws_strip == NULL)
+    return;
+  GList *children = gtk_container_get_children (GTK_CONTAINER (tb->tv_ws_strip));
+  for (GList *l = children; l != NULL; l = l->next)
+    {
+      GtkWidget *tile = GTK_WIDGET (l->data);
+      gpointer tag = g_object_get_data (G_OBJECT (tile), "ws-index-tag");
+      if (tag == NULL)
+        continue;
+      gint idx = GPOINTER_TO_INT (tag) - 1;
+      GtkStyleContext *ctx = gtk_widget_get_style_context (tile);
+      if (idx == tb->tv_selected_ws)
+        gtk_style_context_add_class (ctx, "previewing");
+      else
+        gtk_style_context_remove_class (ctx, "previewing");
+    }
+  g_list_free (children);
+}
+
+static gboolean
+on_tv_ws_enter (GtkWidget *widget, GdkEventCrossing *ev, gpointer user_data)
+{
+  if (ev->detail == GDK_NOTIFY_INFERIOR)
+    return FALSE;
+  Taskbar *tb = g_object_get_data (G_OBJECT (widget), "taskbar");
+  gint idx = GPOINTER_TO_INT (user_data);
+  if (tb != NULL && idx != tb->tv_selected_ws)
+    {
+      tb->tv_selected_ws = idx;
+      update_tv_ws_preview_highlight (tb);
+      populate_tv_windows (tb, idx);
+    }
+  return FALSE;
 }
 
 static void
 on_tv_ws_clicked (GtkButton *btn, gpointer user_data)
 {
   Taskbar *tb = g_object_get_data (G_OBJECT (btn), "taskbar");
-  WnckWorkspace *ws = WNCK_WORKSPACE (user_data);
-  wnck_workspace_activate (ws, gtk_get_current_event_time ());
-  if (tb != NULL && tb->task_view_win != NULL)
-    gtk_widget_hide (tb->task_view_win);
+  gint idx = GPOINTER_TO_INT (user_data);
+  if (tb != NULL)
+    {
+      WnckWorkspace *ws = wnck_screen_get_workspace (tb->screen, idx);
+      if (ws != NULL)
+        wnck_workspace_activate (ws, gtk_get_current_event_time ());
+      hide_task_view (tb);
+    }
+}
+
+static void
+on_tv_ws_remove (GtkButton *btn, gpointer user_data)
+{
+  Taskbar *tb = g_object_get_data (G_OBJECT (btn), "taskbar");
+  gint idx = GPOINTER_TO_INT (user_data);
+  if (tb == NULL)
+    return;
+
+  gint count = wnck_screen_get_workspace_count (tb->screen);
+  if (count <= 1 || idx < 0 || idx >= count)
+    return;
+
+  /* Shift windows cleanly so closing Desktop idx preserves all windows like Windows 11 */
+  for (GList *l = wnck_screen_get_windows (tb->screen); l != NULL; l = l->next)
+    {
+      WnckWindow *win = WNCK_WINDOW (l->data);
+      if (!should_show_window (win) || wnck_window_is_pinned (win))
+        continue;
+      WnckWorkspace *wws = wnck_window_get_workspace (win);
+      if (wws == NULL)
+        continue;
+      gint wnum = wnck_workspace_get_number (wws);
+      if (wnum == idx)
+        {
+          WnckWorkspace *dst = wnck_screen_get_workspace (tb->screen, idx > 0 ? idx - 1 : 0);
+          if (dst != NULL && dst != wws)
+            wnck_window_move_to_workspace (win, dst);
+        }
+      else if (wnum > idx)
+        {
+          WnckWorkspace *dst = wnck_screen_get_workspace (tb->screen, wnum - 1);
+          if (dst != NULL)
+            wnck_window_move_to_workspace (win, dst);
+        }
+    }
+
+  WnckWorkspace *active_ws = wnck_screen_get_active_workspace (tb->screen);
+  if (active_ws != NULL)
+    {
+      gint anum = wnck_workspace_get_number (active_ws);
+      if (anum >= idx && anum > 0)
+        {
+          WnckWorkspace *dst = wnck_screen_get_workspace (tb->screen, anum - 1);
+          if (dst != NULL)
+            wnck_workspace_activate (dst, gtk_get_current_event_time ());
+        }
+    }
+
+  gchar *cmd = g_strdup_printf ("xfconf-query -c xfwm4 -p /general/workspace_count -s %d", count - 1);
+  g_spawn_command_line_async (cmd, NULL);
+  g_free (cmd);
+
+  gint next_sel = (idx >= count - 1) ? (count - 2) : idx;
+  schedule_tv_rebuild (tb, MAX (0, next_sel), 240);
+}
+
+static void
+on_tv_ws_add (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  Taskbar *tb = user_data;
+  if (tb == NULL)
+    return;
+  gint count = wnck_screen_get_workspace_count (tb->screen);
+  if (count >= TV_MAX_WS)
+    return;
+
+  gchar *cmd = g_strdup_printf ("xfconf-query -c xfwm4 -p /general/workspace_count -s %d", count + 1);
+  g_spawn_command_line_async (cmd, NULL);
+  g_free (cmd);
+  schedule_tv_rebuild (tb, count, 240);
+}
+
+static gboolean
+on_tv_backdrop_press (GtkWidget *widget, GdkEventButton *ev, gpointer user_data)
+{
+  (void) widget;
+  if (ev->button == GDK_BUTTON_PRIMARY)
+    {
+      hide_task_view ((Taskbar *) user_data);
+      return TRUE;
+    }
+  return FALSE;
+}
+
+static gboolean
+on_tv_consume_press (GtkWidget *widget, GdkEventButton *ev, gpointer user_data)
+{
+  (void) widget;
+  (void) ev;
+  (void) user_data;
+  return TRUE;
+}
+
+static void
+rebuild_task_view (Taskbar *tb, gint select_ws)
+{
+  if (tb == NULL || tb->task_view_win == NULL)
+    return;
+
+  GdkDisplay *display = gdk_display_get_default ();
+  GdkMonitor *monitor = gdk_display_get_primary_monitor (display);
+  if (monitor == NULL)
+    monitor = gdk_display_get_monitor (display, 0);
+  GdkRectangle geom = { 0, 0, 1920, 1080 };
+  if (monitor != NULL)
+    gdk_monitor_get_geometry (monitor, &geom);
+
+  gint tv_w = geom.width;
+  gint tv_h = MAX (300, geom.height - BAR_HEIGHT - BOTTOM_GAP);
+
+  wnck_screen_force_update (tb->screen);
+
+  /* Refresh live thumbnails for active workspace windows before drawing desktop previews */
+  for (GList *l = wnck_screen_get_windows (tb->screen); l != NULL; l = l->next)
+    {
+      WnckWindow *win = WNCK_WINDOW (l->data);
+      if (should_show_window (win) && !wnck_window_is_minimized (win))
+        cache_window_thumbnail (tb, win);
+    }
+
+  gint ws_count = wnck_screen_get_workspace_count (tb->screen);
+  WnckWorkspace *active_ws = wnck_screen_get_active_workspace (tb->screen);
+  gint active_num = active_ws ? wnck_workspace_get_number (active_ws) : 0;
+
+  if (select_ws < 0 || select_ws >= ws_count)
+    tb->tv_selected_ws = active_num;
+  else
+    tb->tv_selected_ws = select_ws;
+
+  GtkWidget *old_child = gtk_bin_get_child (GTK_BIN (tb->task_view_win));
+  if (old_child != NULL)
+    gtk_widget_destroy (old_child);
+
+  GtkWidget *backdrop = gtk_event_box_new ();
+  gtk_event_box_set_visible_window (GTK_EVENT_BOX (backdrop), TRUE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (backdrop), "tv-backdrop");
+  g_signal_connect (backdrop, "button-press-event", G_CALLBACK (on_tv_backdrop_press), tb);
+
+  GtkWidget *root_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_container_add (GTK_CONTAINER (backdrop), root_box);
+
+  /* Upper/center scrollable window preview grid */
+  GtkWidget *scroll = gtk_scrolled_window_new (NULL, NULL);
+  gtk_style_context_add_class (gtk_widget_get_style_context (scroll), "tv-scroll");
+  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_widget_set_hexpand (scroll, TRUE);
+  gtk_widget_set_vexpand (scroll, TRUE);
+
+  tb->tv_windows_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 18);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->tv_windows_box), "tv-windows-area");
+  gtk_widget_set_halign (tb->tv_windows_box, GTK_ALIGN_CENTER);
+  gtk_widget_set_valign (tb->tv_windows_box, GTK_ALIGN_CENTER);
+  gtk_container_add (GTK_CONTAINER (scroll), tb->tv_windows_box);
+  gtk_box_pack_start (GTK_BOX (root_box), scroll, TRUE, TRUE, 0);
+
+  /* Bottom Virtual Desktops dock */
+  GtkWidget *dock_wrap = gtk_event_box_new ();
+  gtk_event_box_set_visible_window (GTK_EVENT_BOX (dock_wrap), FALSE);
+  gtk_widget_set_halign (dock_wrap, GTK_ALIGN_CENTER);
+  g_signal_connect (dock_wrap, "button-press-event", G_CALLBACK (on_tv_consume_press), tb);
+
+  GtkWidget *dock = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 0);
+  gtk_style_context_add_class (gtk_widget_get_style_context (dock), "tv-ws-dock");
+  gtk_container_add (GTK_CONTAINER (dock_wrap), dock);
+
+  tb->tv_ws_strip = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 14);
+  gtk_box_pack_start (GTK_BOX (dock), tb->tv_ws_strip, FALSE, FALSE, 0);
+
+  for (GList *l = wnck_screen_get_workspaces (tb->screen); l != NULL; l = l->next)
+    {
+      WnckWorkspace *ws = WNCK_WORKSPACE (l->data);
+      gint idx = wnck_workspace_get_number (ws);
+
+      GtkWidget *tile_ev = gtk_event_box_new ();
+      gtk_event_box_set_visible_window (GTK_EVENT_BOX (tile_ev), FALSE);
+      gtk_widget_add_events (tile_ev, GDK_ENTER_NOTIFY_MASK);
+      g_object_set_data (G_OBJECT (tile_ev), "taskbar", tb);
+      g_object_set_data (G_OBJECT (tile_ev), "ws-index-tag", GINT_TO_POINTER (idx + 1));
+      g_signal_connect (tile_ev, "enter-notify-event", G_CALLBACK (on_tv_ws_enter), GINT_TO_POINTER (idx));
+
+      GtkStyleContext *tctx = gtk_widget_get_style_context (tile_ev);
+      gtk_style_context_add_class (tctx, "tv-ws-tile");
+      if (idx == active_num)
+        gtk_style_context_add_class (tctx, "active");
+      if (idx == tb->tv_selected_ws)
+        gtk_style_context_add_class (tctx, "previewing");
+
+      GtkWidget *tile = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+      gtk_container_add (GTK_CONTAINER (tile_ev), tile);
+
+      GtkWidget *thdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+      gchar *lbl_txt = g_strdup_printf ("Desktop %d", idx + 1);
+      GtkWidget *lbl = gtk_label_new (lbl_txt);
+      g_free (lbl_txt);
+      gtk_style_context_add_class (gtk_widget_get_style_context (lbl), "tv-ws-label");
+      gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
+      gtk_box_pack_start (GTK_BOX (thdr), lbl, TRUE, TRUE, 2);
+
+      if (ws_count > 1)
+        {
+          GtkWidget *rm_btn = gtk_button_new_with_label ("×");
+          gtk_button_set_relief (GTK_BUTTON (rm_btn), GTK_RELIEF_NONE);
+          gtk_style_context_add_class (gtk_widget_get_style_context (rm_btn), "tv-ws-close");
+          g_object_set_data (G_OBJECT (rm_btn), "taskbar", tb);
+          g_signal_connect (rm_btn, "clicked", G_CALLBACK (on_tv_ws_remove), GINT_TO_POINTER (idx));
+          gtk_box_pack_end (GTK_BOX (thdr), rm_btn, FALSE, FALSE, 0);
+        }
+      gtk_box_pack_start (GTK_BOX (tile), thdr, FALSE, FALSE, 0);
+
+      GtkWidget *thumb_btn = gtk_button_new ();
+      gtk_button_set_relief (GTK_BUTTON (thumb_btn), GTK_RELIEF_NONE);
+      gtk_style_context_add_class (gtk_widget_get_style_context (thumb_btn), "tv-ws-thumb-btn");
+      cairo_surface_t *ws_surf = build_workspace_preview_surface (tb, ws, &geom);
+      if (ws_surf != NULL)
+        {
+          gtk_container_add (GTK_CONTAINER (thumb_btn), gtk_image_new_from_surface (ws_surf));
+          cairo_surface_destroy (ws_surf);
+        }
+      g_object_set_data (G_OBJECT (thumb_btn), "taskbar", tb);
+      g_signal_connect (thumb_btn, "clicked", G_CALLBACK (on_tv_ws_clicked), GINT_TO_POINTER (idx));
+      gtk_box_pack_start (GTK_BOX (tile), thumb_btn, FALSE, FALSE, 0);
+
+      gtk_box_pack_start (GTK_BOX (tb->tv_ws_strip), tile_ev, FALSE, FALSE, 0);
+    }
+
+  /* "New desktop" card (+) on the right */
+  if (ws_count < TV_MAX_WS)
+    {
+      GtkWidget *add_tile = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+      gtk_style_context_add_class (gtk_widget_get_style_context (add_tile), "tv-ws-tile");
+
+      GtkWidget *add_hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+      GtkWidget *add_lbl = gtk_label_new ("New desktop");
+      gtk_style_context_add_class (gtk_widget_get_style_context (add_lbl), "tv-ws-label");
+      gtk_label_set_xalign (GTK_LABEL (add_lbl), 0.0f);
+      gtk_box_pack_start (GTK_BOX (add_hdr), add_lbl, TRUE, TRUE, 2);
+      gtk_box_pack_start (GTK_BOX (add_tile), add_hdr, FALSE, FALSE, 0);
+
+      GtkWidget *add_btn = gtk_button_new_with_label ("+");
+      gtk_button_set_relief (GTK_BUTTON (add_btn), GTK_RELIEF_NONE);
+      gtk_style_context_add_class (gtk_widget_get_style_context (add_btn), "tv-ws-add-btn");
+      g_signal_connect (add_btn, "clicked", G_CALLBACK (on_tv_ws_add), tb);
+      gtk_box_pack_start (GTK_BOX (add_tile), add_btn, FALSE, FALSE, 0);
+
+      gtk_box_pack_start (GTK_BOX (tb->tv_ws_strip), add_tile, FALSE, FALSE, 0);
+    }
+
+  gtk_box_pack_end (GTK_BOX (root_box), dock_wrap, FALSE, FALSE, 16);
+
+  gtk_container_add (GTK_CONTAINER (tb->task_view_win), backdrop);
+  populate_tv_windows (tb, tb->tv_selected_ws);
+
+  gtk_window_resize (GTK_WINDOW (tb->task_view_win), tv_w, tv_h);
+  gtk_window_move (GTK_WINDOW (tb->task_view_win), geom.x, geom.y);
+  gtk_widget_show_all (tb->task_view_win);
+  gtk_window_present (GTK_WINDOW (tb->task_view_win));
 }
 
 static void
@@ -2146,6 +4098,9 @@ on_task_view_clicked (GtkButton *btn, gpointer user_data)
 {
   (void) btn;
   Taskbar *tb = user_data;
+
+  hide_stale_tooltips (tb);
+  hide_hover_preview (tb);
 
   if (tb->start_menu != NULL)
     gtk_widget_hide (tb->start_menu);
@@ -2156,7 +4111,7 @@ on_task_view_clicked (GtkButton *btn, gpointer user_data)
 
   if (tb->task_view_win != NULL && gtk_widget_get_visible (tb->task_view_win))
     {
-      gtk_widget_hide (tb->task_view_win);
+      hide_task_view (tb);
       return;
     }
 
@@ -2180,134 +4135,7 @@ on_task_view_clicked (GtkButton *btn, gpointer user_data)
       g_signal_connect (tb->task_view_win, "key-press-event", G_CALLBACK (on_popup_key_press), tb);
     }
 
-  GtkWidget *old_child = gtk_bin_get_child (GTK_BIN (tb->task_view_win));
-  if (old_child != NULL)
-    gtk_widget_destroy (old_child);
-
-  GtkWidget *outer = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
-  gtk_style_context_add_class (gtk_widget_get_style_context (outer), "tv-outer");
-
-  GtkWidget *hdr = gtk_label_new ("Task View");
-  gtk_style_context_add_class (gtk_widget_get_style_context (hdr), "start-section-title");
-  gtk_label_set_xalign (GTK_LABEL (hdr), 0.0);
-  gtk_box_pack_start (GTK_BOX (outer), hdr, FALSE, FALSE, 0);
-
-  GtkWidget *grid = gtk_grid_new ();
-  gtk_grid_set_row_spacing (GTK_GRID (grid), 10);
-  gtk_grid_set_column_spacing (GTK_GRID (grid), 10);
-
-  wnck_screen_force_update (tb->screen);
-  int col = 0, row = 0, count = 0;
-  for (GList *l = wnck_screen_get_windows (tb->screen); l != NULL; l = l->next)
-    {
-      WnckWindow *win = WNCK_WINDOW (l->data);
-      if (!should_show_window (win))
-        continue;
-
-      GtkWidget *card = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
-      gtk_style_context_add_class (gtk_widget_get_style_context (card), "tv-card");
-
-      GtkWidget *pick = gtk_button_new ();
-      gtk_button_set_relief (GTK_BUTTON (pick), GTK_RELIEF_NONE);
-      GtkWidget *phbox = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 10);
-
-      GdkPixbuf *raw = wnck_window_get_icon (win);
-      GtkWidget *img;
-      if (raw != NULL)
-        {
-          GdkPixbuf *sc = gdk_pixbuf_scale_simple (raw, 28, 28, GDK_INTERP_BILINEAR);
-          img = gtk_image_new_from_pixbuf (sc);
-          g_object_unref (sc);
-        }
-      else
-        {
-          img = gtk_image_new_from_icon_name ("application-x-executable", GTK_ICON_SIZE_DND);
-          gtk_image_set_pixel_size (GTK_IMAGE (img), 28);
-        }
-
-      GtkWidget *tbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
-      const gchar *name = wnck_window_get_name (win);
-      GtkWidget *tlbl = gtk_label_new (name ? name : "Window");
-      gtk_style_context_add_class (gtk_widget_get_style_context (tlbl), "tv-card-title");
-      gtk_label_set_xalign (GTK_LABEL (tlbl), 0.0);
-      gtk_label_set_ellipsize (GTK_LABEL (tlbl), PANGO_ELLIPSIZE_END);
-      gtk_label_set_max_width_chars (GTK_LABEL (tlbl), 22);
-
-      WnckWorkspace *ws = wnck_window_get_workspace (win);
-      gchar *ws_txt = ws ? g_strdup_printf ("Desktop %d", wnck_workspace_get_number (ws) + 1) : g_strdup ("All desktops");
-      GtkWidget *slbl = gtk_label_new (ws_txt);
-      gtk_style_context_add_class (gtk_widget_get_style_context (slbl), "tv-card-sub");
-      gtk_label_set_xalign (GTK_LABEL (slbl), 0.0);
-      g_free (ws_txt);
-
-      gtk_box_pack_start (GTK_BOX (tbox), tlbl, FALSE, FALSE, 0);
-      gtk_box_pack_start (GTK_BOX (tbox), slbl, FALSE, FALSE, 0);
-      gtk_box_pack_start (GTK_BOX (phbox), img, FALSE, FALSE, 0);
-      gtk_box_pack_start (GTK_BOX (phbox), tbox, TRUE, TRUE, 0);
-      gtk_container_add (GTK_CONTAINER (pick), phbox);
-      g_object_set_data (G_OBJECT (pick), "taskbar", tb);
-      g_signal_connect (pick, "clicked", G_CALLBACK (on_tv_window_clicked), win);
-
-      GtkWidget *close_btn = gtk_button_new_from_icon_name ("window-close-symbolic", GTK_ICON_SIZE_MENU);
-      gtk_button_set_relief (GTK_BUTTON (close_btn), GTK_RELIEF_NONE);
-      gtk_widget_set_valign (close_btn, GTK_ALIGN_CENTER);
-      g_object_set_data (G_OBJECT (close_btn), "taskbar", tb);
-      g_signal_connect (close_btn, "clicked", G_CALLBACK (on_tv_close_clicked), win);
-
-      gtk_box_pack_start (GTK_BOX (card), pick, TRUE, TRUE, 0);
-      gtk_box_pack_end (GTK_BOX (card), close_btn, FALSE, FALSE, 0);
-
-      gtk_grid_attach (GTK_GRID (grid), card, col, row, 1, 1);
-      count++;
-      if (++col >= 3) { col = 0; row++; }
-    }
-
-  if (count == 0)
-    {
-      GtkWidget *empty = gtk_label_new ("No open windows");
-      gtk_style_context_add_class (gtk_widget_get_style_context (empty), "notif-empty");
-      gtk_grid_attach (GTK_GRID (grid), empty, 0, 0, 1, 1);
-    }
-
-  gtk_box_pack_start (GTK_BOX (outer), grid, TRUE, TRUE, 0);
-
-  /* Workspaces strip */
-  GtkWidget *ws_bar = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
-  gtk_style_context_add_class (gtk_widget_get_style_context (ws_bar), "tv-ws-bar");
-  WnckWorkspace *active_ws = wnck_screen_get_active_workspace (tb->screen);
-  for (GList *l = wnck_screen_get_workspaces (tb->screen); l != NULL; l = l->next)
-    {
-      WnckWorkspace *ws = WNCK_WORKSPACE (l->data);
-      gchar *lbl = g_strdup_printf ("Desktop %d", wnck_workspace_get_number (ws) + 1);
-      GtkWidget *wbtn = gtk_button_new_with_label (lbl);
-      g_free (lbl);
-      GtkStyleContext *wctx = gtk_widget_get_style_context (wbtn);
-      gtk_style_context_add_class (wctx, "tv-ws-btn");
-      if (ws == active_ws)
-        gtk_style_context_add_class (wctx, "active");
-      g_object_set_data (G_OBJECT (wbtn), "taskbar", tb);
-      g_signal_connect (wbtn, "clicked", G_CALLBACK (on_tv_ws_clicked), ws);
-      gtk_box_pack_start (GTK_BOX (ws_bar), wbtn, FALSE, FALSE, 0);
-    }
-  gtk_box_pack_end (GTK_BOX (outer), ws_bar, FALSE, FALSE, 0);
-
-  gtk_container_add (GTK_CONTAINER (tb->task_view_win), outer);
-  gtk_widget_show_all (tb->task_view_win);
-
-  GtkRequisition req;
-  gtk_widget_get_preferred_size (tb->task_view_win, NULL, &req);
-
-  GdkDisplay *display = gdk_display_get_default ();
-  GdkMonitor *monitor = gdk_display_get_primary_monitor (display);
-  if (monitor == NULL)
-    monitor = gdk_display_get_monitor (display, 0);
-  GdkRectangle geom;
-  gdk_monitor_get_geometry (monitor, &geom);
-
-  gint tx = geom.x + (geom.width - req.width) / 2;
-  gint ty = geom.y + geom.height - BAR_HEIGHT - BOTTOM_GAP - req.height - 12;
-  gtk_window_move (GTK_WINDOW (tb->task_view_win), tx, ty);
-  gtk_window_present (GTK_WINDOW (tb->task_view_win));
+  rebuild_task_view (tb, -1);
 }
 
 static gboolean
@@ -2347,7 +4175,9 @@ main (int argc, char **argv)
   load_css ();
 
   Taskbar *tb = g_new0 (Taskbar, 1);
-  tb->app_buttons = g_hash_table_new (g_direct_hash, g_direct_equal);
+  tb->app_groups = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, app_group_free);
+  tb->win_to_group = g_hash_table_new (g_direct_hash, g_direct_equal);
+  tb->thumb_cache = g_hash_table_new_full (g_direct_hash, g_direct_equal, NULL, destroy_cairo_surface);
   tb->pinned_buttons = g_hash_table_new_full (g_str_hash, g_str_equal, g_free, NULL);
   tb->pinned_ids = g_ptr_array_new_with_free_func (g_free);
   load_pinned_ids (tb);
@@ -2361,7 +4191,7 @@ main (int argc, char **argv)
   gtk_window_set_skip_pager_hint (GTK_WINDOW (tb->window), TRUE);
   gtk_window_set_accept_focus (GTK_WINDOW (tb->window), TRUE);
   gtk_window_stick (GTK_WINDOW (tb->window));
-  gtk_window_set_keep_above (GTK_WINDOW (tb->window), TRUE);
+  /* Standard EWMH dock without _NET_WM_STATE_ABOVE so fullscreen apps cover it */
 
   GdkScreen *gs = gtk_widget_get_screen (tb->window);
   GdkVisual *vis = gdk_screen_get_rgba_visual (gs);
@@ -2465,6 +4295,14 @@ main (int argc, char **argv)
   g_signal_connect (tb->screen, "window-opened", G_CALLBACK (on_window_opened), tb);
   g_signal_connect (tb->screen, "window-closed", G_CALLBACK (on_window_closed), tb);
   g_signal_connect (tb->screen, "active-window-changed", G_CALLBACK (on_active_window_changed), tb);
+  g_signal_connect (tb->screen, "active-window-changed", G_CALLBACK (on_active_window_dismiss_tooltips), tb);
+
+  gtk_widget_add_events (tb->window, GDK_LEAVE_NOTIFY_MASK | GDK_BUTTON_PRESS_MASK | GDK_FOCUS_CHANGE_MASK);
+  g_signal_connect (tb->window, "leave-notify-event", G_CALLBACK (on_bar_dismiss_tooltips), tb);
+  g_signal_connect (tb->window, "focus-out-event", G_CALLBACK (on_bar_dismiss_tooltips), tb);
+  g_signal_connect (tb->window, "button-press-event", G_CALLBACK (on_bar_dismiss_tooltips), tb);
+  g_signal_connect (tb->apps_box, "add", G_CALLBACK (on_apps_box_child_added), tb);
+  attach_tooltip_guard_recursive (tb->bar, tb);
 
   gtk_widget_show_all (tb->window);
   g_unix_signal_add (SIGUSR1, on_sigusr1_toggle_start, tb);

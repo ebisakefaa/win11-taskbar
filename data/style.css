@@ -2,7 +2,8 @@ window.taskbar-window,
 window.start-menu-window,
 window.notif-cal-window,
 window.kbd-menu-window,
-window.task-view-window {
+window.task-view-window,
+window.hover-preview-window {
   background-color: transparent;
 }
 
@@ -303,59 +304,245 @@ calendar.tb-calendar:selected {
   background-color: rgba(255, 255, 255, 0.16);
 }
 
-.tv-outer {
-  background-color: rgba(24, 26, 36, 0.95);
+/* Windows 11-style Full-Screen Task View & Virtual Desktops */
+.tv-backdrop {
+  background-color: rgba(12, 16, 26, 0.74);
+}
+
+.tv-scroll,
+.tv-scroll viewport {
+  background-color: transparent;
+  border: none;
+}
+
+.tv-windows-area {
+  padding: 36px 40px 24px 40px;
+}
+
+.tv-empty-label {
+  color: rgba(255, 255, 255, 0.62);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.tv-win-card {
+  background-color: rgba(34, 38, 50, 0.88);
   border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 12px;
+  padding: 10px;
+}
+
+.tv-win-card:hover {
+  background-color: rgba(48, 53, 70, 0.94);
+  border-color: rgba(255, 255, 255, 0.34);
+}
+
+.tv-win-card.active {
+  border-color: rgba(155, 135, 245, 0.76);
+}
+
+.tv-win-hdr {
+  padding: 0 2px;
+}
+
+.tv-win-title {
+  color: #f5f5f7;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.tv-ws-dock {
+  background-color: rgba(26, 30, 42, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.15);
   border-radius: 14px;
-  padding: 18px 20px;
+  padding: 12px 16px;
 }
 
-.tv-card {
-  background-color: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+.tv-ws-tile {
+  background-color: transparent;
+  border: 1px solid transparent;
   border-radius: 10px;
-  padding: 12px 14px;
-  min-width: 210px;
+  padding: 8px;
 }
 
-.tv-card:hover {
-  background-color: rgba(155, 135, 245, 0.22);
-  border-color: rgba(155, 135, 245, 0.55);
+.tv-ws-tile:hover,
+.tv-ws-tile.previewing {
+  background-color: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.18);
 }
 
-.tv-card-title {
+.tv-ws-tile.active {
+  background-color: rgba(255, 255, 255, 0.13);
+  border-color: rgba(155, 135, 245, 0.82);
+}
+
+.tv-ws-label {
   color: #f3f3f3;
   font-size: 12px;
   font-weight: 600;
 }
 
-.tv-card-sub {
-  color: rgba(255, 255, 255, 0.58);
-  font-size: 10px;
-}
-
-.tv-ws-bar {
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
-  padding-top: 10px;
-  margin-top: 10px;
-}
-
-.tv-ws-btn {
-  background-color: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  border-radius: 8px;
-  color: #f3f3f3;
-  font-size: 11px;
-  padding: 6px 14px;
+.tv-ws-close {
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  min-width: 22px;
+  min-height: 22px;
+  padding: 0 5px;
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 13px;
+  font-weight: 700;
   box-shadow: none;
 }
 
-.tv-ws-btn.active {
-  background-color: rgba(155, 135, 245, 0.35);
-  border-color: #9b87f5;
+.tv-ws-close:hover {
+  background-color: rgba(232, 17, 35, 0.88);
+  color: #ffffff;
+}
+
+.tv-ws-thumb-btn {
+  background: transparent;
+  border: none;
+  border-radius: 8px;
+  padding: 0;
+  box-shadow: none;
+}
+
+.tv-ws-add-btn {
+  background-color: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  min-width: 216px;
+  min-height: 122px;
+  color: rgba(255, 255, 255, 0.88);
+  font-size: 28px;
+  font-weight: 300;
+  box-shadow: none;
+}
+
+.tv-ws-add-btn:hover {
+  background-color: rgba(255, 255, 255, 0.15);
+  border-color: rgba(255, 255, 255, 0.30);
 }
 
 .start-app-row.selected {
   background-color: rgba(155, 135, 245, 0.28);
   border-radius: 6px;
+}
+
+/* Multi-window grouped icon cue */
+.tb-btn.running.multi {
+  background-color: rgba(255, 255, 255, 0.06);
+  box-shadow: inset 0 -1px 0 rgba(255, 255, 255, 0.14);
+}
+
+.tb-btn.running.multi .tb-app-indicator {
+  min-width: 14px;
+  background-color: rgba(255, 255, 255, 0.78);
+}
+
+.tb-btn.active.multi .tb-app-indicator {
+  min-width: 22px;
+  background-color: #9b87f5;
+}
+
+/* Windows 11-style Hover Window List with Close (X) Button */
+.hover-card-outer {
+  background-color: rgba(28, 30, 40, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 10px;
+  padding: 6px;
+}
+
+.hover-win-row {
+  background-color: rgba(255, 255, 255, 0.04);
+  border: 1px solid transparent;
+  border-radius: 7px;
+  padding: 2px;
+}
+
+.hover-win-row:hover {
+  background-color: rgba(255, 255, 255, 0.10);
+  border-color: rgba(255, 255, 255, 0.12);
+}
+
+.hover-win-row.active {
+  background-color: rgba(155, 135, 245, 0.18);
+  border-color: rgba(155, 135, 245, 0.42);
+}
+
+.hover-win-main {
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 5px 8px;
+  box-shadow: none;
+}
+
+.hover-win-title {
+  color: #f3f3f3;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.hover-win-close {
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  min-width: 26px;
+  min-height: 26px;
+  padding: 0 6px;
+  color: rgba(255, 255, 255, 0.78);
+  font-size: 15px;
+  font-weight: 700;
+  box-shadow: none;
+}
+
+.hover-win-close:hover {
+  background-color: rgba(232, 17, 35, 0.88);
+  color: #ffffff;
+}
+
+/* Windows 11-style Horizontal Live Thumbnail Preview Cards */
+.hover-thumb-card {
+  background-color: rgba(44, 46, 56, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  border-radius: 10px;
+  padding: 8px;
+}
+
+.hover-thumb-card:hover {
+  background-color: rgba(255, 255, 255, 0.11);
+  border-color: rgba(255, 255, 255, 0.22);
+}
+
+.hover-thumb-card.active {
+  border-color: rgba(155, 135, 245, 0.52);
+}
+
+.hover-thumb-hdr {
+  padding: 0 2px;
+}
+
+.hover-thumb-title-btn {
+  background: transparent;
+  border: none;
+  border-radius: 5px;
+  padding: 2px 4px;
+  min-height: 24px;
+  box-shadow: none;
+}
+
+.hover-thumb-title {
+  color: #f3f3f3;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.hover-thumb-btn {
+  background: transparent;
+  border: none;
+  border-radius: 6px;
+  padding: 0;
+  box-shadow: none;
 }
