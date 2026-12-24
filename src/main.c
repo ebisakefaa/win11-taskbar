@@ -27,8 +27,8 @@
 #define APP_ICON_SZ    36
 #define MENU_WIDTH     580
 #define MENU_HEIGHT    600
-#define NOTIF_WIDTH    340
-#define NOTIF_HEIGHT   490
+#define NOTIF_WIDTH    356
+#define NOTIF_HEIGHT   610
 
 typedef struct {
   GtkWidget  *window;
@@ -51,9 +51,35 @@ typedef struct {
   GtkWidget  *all_apps_list;
   GtkWidget  *power_popover;
   GtkWidget  *notif_win;
+  GtkWidget  *notif_outer;
   GtkWidget  *task_view_win;
   GtkWidget  *notif_list;
-  GtkWidget  *dnd_switch;
+  GtkWidget  *notif_clear_btn;
+  GtkWidget  *dnd_btn;
+  gboolean    dnd_enabled;
+  GtkWidget  *cal_time_lbl;
+  GtkWidget  *cal_ampm_lbl;
+  GtkWidget  *cal_date_lbl;
+  GtkWidget  *cal_toggle_btn;
+  GtkWidget  *cal_body_box;
+  GtkWidget  *cal_month_lbl;
+  GtkWidget  *cal_grid;
+  gboolean    cal_collapsed;
+  gint        cal_year;
+  gint        cal_month;
+  gint        cal_sel_year;
+  gint        cal_sel_month;
+  gint        cal_sel_day;
+  guint       cal_tick_id;
+  GtkWidget  *focus_minus_btn;
+  GtkWidget  *focus_plus_btn;
+  GtkWidget  *focus_dur_lbl;
+  GtkWidget  *focus_start_btn;
+  gint        focus_minutes;
+  gint        focus_remaining_sec;
+  gboolean    focus_running;
+  gboolean    focus_prev_dnd;
+  guint       focus_timer_id;
   WnckHandle *wnck_handle;
   WnckScreen *screen;
   GHashTable *app_groups;      /* group_key (char*) -> AppGroup* */
@@ -2313,7 +2339,7 @@ build_kbd_button (Taskbar *tb)
   return btn;
 }
 
-/* ---------- Notification + Calendar Flyout (Clock Click) ---------- */
+/* ---------- Notification + Calendar Flyout (Windows 11 Two-Card Style) ---------- */
 static void
 clear_container (GtkWidget *container)
 {
@@ -2323,30 +2349,141 @@ clear_container (GtkWidget *container)
   g_list_free (children);
 }
 
+/* Strip HTML tags (e.g. <a href="...">) and decode common entities from notification text */
+static gchar *
+strip_notif_html (const gchar *input)
+{
+  if (input == NULL || input[0] == '\0')
+    return g_strdup ("");
+
+  GString *out = g_string_sized_new (strlen (input));
+  gboolean in_tag = FALSE;
+
+  for (const gchar *p = input; *p != '\0'; p++)
+    {
+      if (*p == '<')
+        {
+          in_tag = TRUE;
+          continue;
+        }
+      if (*p == '>')
+        {
+          in_tag = FALSE;
+          continue;
+        }
+      if (in_tag)
+        continue;
+
+      if (*p == '&')
+        {
+          if (g_str_has_prefix (p, "&amp;"))       { g_string_append_c (out, '&');  p += 4; continue; }
+          if (g_str_has_prefix (p, "&lt;"))        { g_string_append_c (out, '<');  p += 3; continue; }
+          if (g_str_has_prefix (p, "&gt;"))        { g_string_append_c (out, '>');  p += 3; continue; }
+          if (g_str_has_prefix (p, "&quot;"))      { g_string_append_c (out, '"');  p += 5; continue; }
+          if (g_str_has_prefix (p, "&apos;"))      { g_string_append_c (out, '\''); p += 5; continue; }
+          if (g_str_has_prefix (p, "&#39;"))       { g_string_append_c (out, '\''); p += 4; continue; }
+          if (g_str_has_prefix (p, "&nbsp;"))      { g_string_append_c (out, ' ');  p += 5; continue; }
+        }
+
+      if (*p == '\r' || *p == '\n' || *p == '\t')
+        {
+          if (out->len > 0 && out->str[out->len - 1] != ' ')
+            g_string_append_c (out, ' ');
+        }
+      else
+        {
+          g_string_append_c (out, *p);
+        }
+    }
+
+  g_strstrip (out->str);
+  return g_string_free (out, FALSE);
+}
+
+static void
+sync_dnd_button_ui (Taskbar *tb)
+{
+  if (tb == NULL || tb->dnd_btn == NULL)
+    return;
+
+  GtkStyleContext *ctx = gtk_widget_get_style_context (tb->dnd_btn);
+  if (tb->dnd_enabled)
+    {
+      gtk_style_context_add_class (ctx, "active");
+      gtk_widget_set_tooltip_text (tb->dnd_btn, "Do not disturb: On");
+    }
+  else
+    {
+      gtk_style_context_remove_class (ctx, "active");
+      gtk_widget_set_tooltip_text (tb->dnd_btn, "Do not disturb: Off");
+    }
+}
+
+static void
+set_dnd_state (Taskbar *tb, gboolean enabled)
+{
+  tb->dnd_enabled = enabled;
+  sync_dnd_button_ui (tb);
+  gchar *cmd = g_strdup_printf ("xfconf-query -c xfce4-notifyd -p /do-not-disturb -n -t bool -s %s",
+                                enabled ? "true" : "false");
+  g_spawn_command_line_async (cmd, NULL);
+  g_free (cmd);
+}
+
+static void
+refresh_dnd_state (Taskbar *tb)
+{
+  gchar *out = NULL;
+  gboolean enabled = FALSE;
+  if (g_spawn_command_line_sync ("xfconf-query -c xfce4-notifyd -p /do-not-disturb", &out, NULL, NULL, NULL) && out != NULL)
+    {
+      g_strstrip (out);
+      enabled = (g_ascii_strcasecmp (out, "true") == 0);
+      g_free (out);
+    }
+  tb->dnd_enabled = enabled;
+  sync_dnd_button_ui (tb);
+}
+
+static void
+on_dnd_btn_clicked (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  Taskbar *tb = user_data;
+  set_dnd_state (tb, !tb->dnd_enabled);
+}
+
 static void
 add_notif_card (GtkWidget *list, const gchar *summary, const gchar *body)
 {
-  GtkWidget *card = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  gchar *clean_sum = strip_notif_html (summary);
+  gchar *clean_body = strip_notif_html (body);
+
+  GtkWidget *card = gtk_box_new (GTK_ORIENTATION_VERTICAL, 3);
   gtk_style_context_add_class (gtk_widget_get_style_context (card), "notif-card");
 
-  GtkWidget *s_lbl = gtk_label_new (summary && summary[0] ? summary : "Notification");
+  GtkWidget *s_lbl = gtk_label_new (clean_sum[0] ? clean_sum : "Notification");
   gtk_style_context_add_class (gtk_widget_get_style_context (s_lbl), "notif-summary");
-  gtk_label_set_xalign (GTK_LABEL (s_lbl), 0.0);
+  gtk_label_set_xalign (GTK_LABEL (s_lbl), 0.0f);
   gtk_label_set_line_wrap (GTK_LABEL (s_lbl), TRUE);
+  gtk_label_set_line_wrap_mode (GTK_LABEL (s_lbl), PANGO_WRAP_WORD_CHAR);
   gtk_label_set_max_width_chars (GTK_LABEL (s_lbl), 38);
   gtk_box_pack_start (GTK_BOX (card), s_lbl, FALSE, FALSE, 0);
 
-  if (body && body[0])
+  if (clean_body[0] != '\0')
     {
-      GtkWidget *b_lbl = gtk_label_new (body);
+      GtkWidget *b_lbl = gtk_label_new (clean_body);
       gtk_style_context_add_class (gtk_widget_get_style_context (b_lbl), "notif-body");
-      gtk_label_set_xalign (GTK_LABEL (b_lbl), 0.0);
+      gtk_label_set_xalign (GTK_LABEL (b_lbl), 0.0f);
       gtk_label_set_line_wrap (GTK_LABEL (b_lbl), TRUE);
+      gtk_label_set_line_wrap_mode (GTK_LABEL (b_lbl), PANGO_WRAP_WORD_CHAR);
       gtk_label_set_max_width_chars (GTK_LABEL (b_lbl), 38);
       gtk_box_pack_start (GTK_BOX (card), b_lbl, FALSE, FALSE, 0);
     }
 
-  gtk_box_pack_start (GTK_BOX (list), card, FALSE, FALSE, 2);
+  gtk_box_pack_start (GTK_BOX (list), card, FALSE, FALSE, 0);
+  g_free (clean_sum);
+  g_free (clean_body);
 }
 
 static void
@@ -2410,15 +2547,28 @@ populate_notifications (Taskbar *tb)
       g_free (log_path);
     }
 
+  if (tb->notif_clear_btn != NULL)
+    {
+      if (count > 0)
+        gtk_widget_show (tb->notif_clear_btn);
+      else
+        gtk_widget_hide (tb->notif_clear_btn);
+    }
+
   if (count == 0)
     {
       GtkWidget *empty = gtk_label_new ("No new notifications");
       gtk_style_context_add_class (gtk_widget_get_style_context (empty), "notif-empty");
-      gtk_box_pack_start (GTK_BOX (tb->notif_list), empty, FALSE, FALSE, 0);
+      gtk_widget_set_halign (empty, GTK_ALIGN_CENTER);
+      gtk_widget_set_valign (empty, GTK_ALIGN_CENTER);
+      gtk_widget_set_vexpand (empty, TRUE);
+      gtk_box_pack_start (GTK_BOX (tb->notif_list), empty, TRUE, TRUE, 0);
     }
 
   gtk_widget_show_all (tb->notif_list);
 }
+
+static void reposition_notif_cal_window (Taskbar *tb);
 
 static void
 on_clear_notifs_clicked (GtkButton *btn, gpointer user_data)
@@ -2440,18 +2590,8 @@ on_clear_notifs_clicked (GtkButton *btn, gpointer user_data)
   g_free (log_path);
 
   populate_notifications (tb);
-}
-
-static gboolean
-on_dnd_toggled (GtkSwitch *sw, gboolean state, gpointer user_data)
-{
-  (void) sw;
-  (void) user_data;
-  gchar *cmd = g_strdup_printf ("xfconf-query -c xfce4-notifyd -p /do-not-disturb -n -t bool -s %s",
-                                state ? "true" : "false");
-  g_spawn_command_line_async (cmd, NULL);
-  g_free (cmd);
-  return FALSE;
+  if (tb->notif_win != NULL && gtk_widget_get_visible (tb->notif_win))
+    reposition_notif_cal_window (tb);
 }
 
 static gboolean
@@ -2478,8 +2618,396 @@ on_popup_key_press (GtkWidget *widget, GdkEventKey *event, gpointer user_data)
 }
 
 static void
+reposition_notif_cal_window (Taskbar *tb)
+{
+  if (tb == NULL || tb->notif_win == NULL || tb->notif_outer == NULL)
+    return;
+
+  GdkDisplay *display = gdk_display_get_default ();
+  GdkMonitor *monitor = gdk_display_get_primary_monitor (display);
+  if (monitor == NULL)
+    monitor = gdk_display_get_monitor (display, 0);
+  GdkRectangle geom = { 0, 0, 1920, 1080 };
+  if (monitor != NULL)
+    gdk_monitor_get_geometry (monitor, &geom);
+
+  gint max_h = MAX (300, geom.height - BAR_HEIGHT - BOTTOM_GAP - 22);
+  GtkRequisition nat;
+  gtk_widget_get_preferred_size (tb->notif_outer, NULL, &nat);
+  gint win_w = MAX (NOTIF_WIDTH, nat.width);
+  gint win_h = CLAMP (nat.height, 120, max_h);
+  gtk_window_resize (GTK_WINDOW (tb->notif_win), win_w, win_h);
+
+  gint nx = geom.x + geom.width - win_w - 12;
+  gint ny = geom.y + geom.height - BAR_HEIGHT - BOTTOM_GAP - win_h - 10;
+  if (ny < geom.y + 10)
+    ny = geom.y + 10;
+
+  gtk_window_move (GTK_WINDOW (tb->notif_win), nx, ny);
+}
+
+static void
+update_cal_live_clock (Taskbar *tb)
+{
+  if (tb == NULL || tb->cal_time_lbl == NULL)
+    return;
+
+  time_t now = time (NULL);
+  struct tm *tm = localtime (&now);
+  if (tm == NULL)
+    return;
+
+  int hour12 = tm->tm_hour % 12;
+  if (hour12 == 0)
+    hour12 = 12;
+
+  gchar *tstr = g_strdup_printf ("%d:%02d:%02d", hour12, tm->tm_min, tm->tm_sec);
+  gtk_label_set_text (GTK_LABEL (tb->cal_time_lbl), tstr);
+  g_free (tstr);
+
+  gtk_label_set_text (GTK_LABEL (tb->cal_ampm_lbl), tm->tm_hour >= 12 ? "PM" : "AM");
+
+  char month_buf[32], wday_buf[32];
+  strftime (wday_buf, sizeof (wday_buf), "%A", tm);
+  strftime (month_buf, sizeof (month_buf), "%B", tm);
+  gchar *dstr = g_strdup_printf ("%s, %s %d", wday_buf, month_buf, tm->tm_mday);
+  gtk_label_set_text (GTK_LABEL (tb->cal_date_lbl), dstr);
+  g_free (dstr);
+}
+
+static gboolean
+on_cal_clock_tick (gpointer user_data)
+{
+  Taskbar *tb = user_data;
+  if (tb == NULL || tb->notif_win == NULL || !gtk_widget_get_visible (tb->notif_win))
+    {
+      if (tb != NULL)
+        tb->cal_tick_id = 0;
+      return G_SOURCE_REMOVE;
+    }
+  update_cal_live_clock (tb);
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+on_notif_win_hide (GtkWidget *widget, gpointer user_data)
+{
+  (void) widget;
+  Taskbar *tb = user_data;
+  if (tb != NULL && tb->cal_tick_id != 0)
+    {
+      g_source_remove (tb->cal_tick_id);
+      tb->cal_tick_id = 0;
+    }
+}
+
+static void rebuild_calendar_grid (Taskbar *tb);
+
+static void
+on_cal_day_clicked (GtkButton *btn, gpointer user_data)
+{
+  Taskbar *tb = user_data;
+  gint y = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (btn), "cal-y"));
+  gint m = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (btn), "cal-m"));
+  gint d = GPOINTER_TO_INT (g_object_get_data (G_OBJECT (btn), "cal-d"));
+
+  tb->cal_year = y;
+  tb->cal_month = m;
+  tb->cal_sel_year = y;
+  tb->cal_sel_month = m;
+  tb->cal_sel_day = d;
+  rebuild_calendar_grid (tb);
+}
+
+static void
+on_cal_prev_month (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  Taskbar *tb = user_data;
+  tb->cal_month--;
+  if (tb->cal_month < 1)
+    {
+      tb->cal_month = 12;
+      tb->cal_year--;
+    }
+  rebuild_calendar_grid (tb);
+}
+
+static void
+on_cal_next_month (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  Taskbar *tb = user_data;
+  tb->cal_month++;
+  if (tb->cal_month > 12)
+    {
+      tb->cal_month = 1;
+      tb->cal_year++;
+    }
+  rebuild_calendar_grid (tb);
+}
+
+static void
+on_cal_jump_today (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  Taskbar *tb = user_data;
+  time_t now = time (NULL);
+  struct tm *tm = localtime (&now);
+  if (tm == NULL)
+    return;
+  tb->cal_year = tm->tm_year + 1900;
+  tb->cal_month = tm->tm_mon + 1;
+  tb->cal_sel_year = tb->cal_year;
+  tb->cal_sel_month = tb->cal_month;
+  tb->cal_sel_day = tm->tm_mday;
+  rebuild_calendar_grid (tb);
+}
+
+static void
+rebuild_calendar_grid (Taskbar *tb)
+{
+  if (tb == NULL || tb->cal_grid == NULL)
+    return;
+
+  static const gchar *month_names[12] = {
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"
+  };
+  static const gchar *day_names[7] = { "Su", "Mo", "Tu", "We", "Th", "Fr", "Sa" };
+
+  gchar *mhdr = g_strdup_printf ("%s %d", month_names[CLAMP (tb->cal_month - 1, 0, 11)], tb->cal_year);
+  gtk_label_set_text (GTK_LABEL (tb->cal_month_lbl), mhdr);
+  g_free (mhdr);
+
+  clear_container (tb->cal_grid);
+
+  for (int c = 0; c < 7; c++)
+    {
+      GtkWidget *dlbl = gtk_label_new (day_names[c]);
+      gtk_style_context_add_class (gtk_widget_get_style_context (dlbl), "cal-weekday");
+      gtk_grid_attach (GTK_GRID (tb->cal_grid), dlbl, c, 0, 1, 1);
+    }
+
+  time_t now = time (NULL);
+  struct tm *tm = localtime (&now);
+  gint today_y = tm ? (tm->tm_year + 1900) : tb->cal_year;
+  gint today_m = tm ? (tm->tm_mon + 1) : tb->cal_month;
+  gint today_d = tm ? tm->tm_mday : 1;
+
+  GDate first;
+  g_date_set_dmy (&first, 1, (GDateMonth) tb->cal_month, (GDateYear) tb->cal_year);
+  GDateWeekday wd = g_date_get_weekday (&first);
+  int start_col = (wd == G_DATE_SUNDAY) ? 0 : (int) wd;
+  int days_in_month = (int) g_date_get_days_in_month ((GDateMonth) tb->cal_month, (GDateYear) tb->cal_year);
+
+  int prev_m = tb->cal_month - 1;
+  int prev_y = tb->cal_year;
+  if (prev_m < 1) { prev_m = 12; prev_y--; }
+  int days_in_prev = (int) g_date_get_days_in_month ((GDateMonth) prev_m, (GDateYear) prev_y);
+
+  int next_m = tb->cal_month + 1;
+  int next_y = tb->cal_year;
+  if (next_m > 12) { next_m = 1; next_y++; }
+
+  for (int idx = 0; idx < 42; idx++)
+    {
+      int row = 1 + (idx / 7);
+      int col = idx % 7;
+      int cell_y, cell_m, cell_d;
+      gboolean other_month = FALSE;
+
+      if (idx < start_col)
+        {
+          cell_y = prev_y;
+          cell_m = prev_m;
+          cell_d = days_in_prev - start_col + idx + 1;
+          other_month = TRUE;
+        }
+      else if (idx < start_col + days_in_month)
+        {
+          cell_y = tb->cal_year;
+          cell_m = tb->cal_month;
+          cell_d = idx - start_col + 1;
+        }
+      else
+        {
+          cell_y = next_y;
+          cell_m = next_m;
+          cell_d = idx - (start_col + days_in_month) + 1;
+          other_month = TRUE;
+        }
+
+      gchar *num = g_strdup_printf ("%d", cell_d);
+      GtkWidget *dbtn = gtk_button_new_with_label (num);
+      g_free (num);
+      gtk_button_set_relief (GTK_BUTTON (dbtn), GTK_RELIEF_NONE);
+      gtk_widget_set_halign (dbtn, GTK_ALIGN_CENTER);
+      gtk_widget_set_valign (dbtn, GTK_ALIGN_CENTER);
+
+      GtkStyleContext *dctx = gtk_widget_get_style_context (dbtn);
+      gtk_style_context_add_class (dctx, "cal-day-btn");
+      if (other_month)
+        gtk_style_context_add_class (dctx, "other-month");
+      if (cell_y == today_y && cell_m == today_m && cell_d == today_d)
+        gtk_style_context_add_class (dctx, "today");
+      else if (cell_y == tb->cal_sel_year && cell_m == tb->cal_sel_month && cell_d == tb->cal_sel_day)
+        gtk_style_context_add_class (dctx, "selected");
+
+      g_object_set_data (G_OBJECT (dbtn), "cal-y", GINT_TO_POINTER (cell_y));
+      g_object_set_data (G_OBJECT (dbtn), "cal-m", GINT_TO_POINTER (cell_m));
+      g_object_set_data (G_OBJECT (dbtn), "cal-d", GINT_TO_POINTER (cell_d));
+      g_signal_connect (dbtn, "clicked", G_CALLBACK (on_cal_day_clicked), tb);
+
+      gtk_grid_attach (GTK_GRID (tb->cal_grid), dbtn, col, row, 1, 1);
+    }
+
+  gtk_widget_show_all (tb->cal_grid);
+}
+
+static void
+on_cal_toggle_collapse (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  Taskbar *tb = user_data;
+  tb->cal_collapsed = !tb->cal_collapsed;
+
+  if (tb->cal_collapsed)
+    {
+      gtk_widget_hide (tb->cal_body_box);
+      gtk_button_set_image (GTK_BUTTON (tb->cal_toggle_btn),
+                            gtk_image_new_from_icon_name ("pan-up-symbolic", GTK_ICON_SIZE_MENU));
+    }
+  else
+    {
+      gtk_widget_show_all (tb->cal_body_box);
+      gtk_button_set_image (GTK_BUTTON (tb->cal_toggle_btn),
+                            gtk_image_new_from_icon_name ("pan-down-symbolic", GTK_ICON_SIZE_MENU));
+    }
+  reposition_notif_cal_window (tb);
+}
+
+static void
+update_focus_ui (Taskbar *tb)
+{
+  if (tb == NULL || tb->focus_dur_lbl == NULL)
+    return;
+
+  if (tb->focus_running)
+    {
+      gint mins = tb->focus_remaining_sec / 60;
+      gint secs = tb->focus_remaining_sec % 60;
+      gchar *markup = g_strdup_printf ("<b>%02d:%02d</b> left", mins, secs);
+      gtk_label_set_markup (GTK_LABEL (tb->focus_dur_lbl), markup);
+      g_free (markup);
+
+      gtk_widget_set_sensitive (tb->focus_minus_btn, FALSE);
+      gtk_widget_set_sensitive (tb->focus_plus_btn, FALSE);
+      gtk_button_set_label (GTK_BUTTON (tb->focus_start_btn), "■  End");
+      gtk_style_context_add_class (gtk_widget_get_style_context (tb->focus_start_btn), "active");
+    }
+  else
+    {
+      gchar *markup = g_strdup_printf ("<b>%d</b> mins", tb->focus_minutes);
+      gtk_label_set_markup (GTK_LABEL (tb->focus_dur_lbl), markup);
+      g_free (markup);
+
+      gtk_widget_set_sensitive (tb->focus_minus_btn, tb->focus_minutes > 5);
+      gtk_widget_set_sensitive (tb->focus_plus_btn, tb->focus_minutes < 120);
+      gtk_button_set_label (GTK_BUTTON (tb->focus_start_btn), "▶  Focus");
+      gtk_style_context_remove_class (gtk_widget_get_style_context (tb->focus_start_btn), "active");
+    }
+}
+
+static void
+stop_focus_session (Taskbar *tb, gboolean completed)
+{
+  if (tb->focus_timer_id != 0)
+    {
+      g_source_remove (tb->focus_timer_id);
+      tb->focus_timer_id = 0;
+    }
+  tb->focus_running = FALSE;
+  tb->focus_remaining_sec = 0;
+  set_dnd_state (tb, tb->focus_prev_dnd);
+  update_focus_ui (tb);
+
+  if (completed)
+    g_spawn_command_line_async ("notify-send 'Focus session complete' 'Your focus timer has finished.'", NULL);
+}
+
+static gboolean
+on_focus_tick (gpointer user_data)
+{
+  Taskbar *tb = user_data;
+  if (!tb->focus_running)
+    {
+      tb->focus_timer_id = 0;
+      return G_SOURCE_REMOVE;
+    }
+
+  tb->focus_remaining_sec--;
+  if (tb->focus_remaining_sec <= 0)
+    {
+      stop_focus_session (tb, TRUE);
+      return G_SOURCE_REMOVE;
+    }
+
+  update_focus_ui (tb);
+  return G_SOURCE_CONTINUE;
+}
+
+static void
+on_focus_minus (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  Taskbar *tb = user_data;
+  if (!tb->focus_running && tb->focus_minutes > 5)
+    {
+      tb->focus_minutes -= 5;
+      update_focus_ui (tb);
+    }
+}
+
+static void
+on_focus_plus (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  Taskbar *tb = user_data;
+  if (!tb->focus_running && tb->focus_minutes < 120)
+    {
+      tb->focus_minutes += 5;
+      update_focus_ui (tb);
+    }
+}
+
+static void
+on_focus_start_toggle (GtkButton *btn, gpointer user_data)
+{
+  (void) btn;
+  Taskbar *tb = user_data;
+  if (tb->focus_running)
+    {
+      stop_focus_session (tb, FALSE);
+      return;
+    }
+
+  tb->focus_prev_dnd = tb->dnd_enabled;
+  tb->focus_running = TRUE;
+  tb->focus_remaining_sec = tb->focus_minutes * 60;
+  set_dnd_state (tb, TRUE);
+  update_focus_ui (tb);
+  if (tb->focus_timer_id != 0)
+    g_source_remove (tb->focus_timer_id);
+  tb->focus_timer_id = g_timeout_add_seconds (1, on_focus_tick, tb);
+}
+
+static void
 build_notif_cal_window (Taskbar *tb)
 {
+  tb->focus_minutes = 30;
+  tb->cal_collapsed = FALSE;
+
   tb->notif_win = gtk_window_new (GTK_WINDOW_TOPLEVEL);
   gtk_style_context_add_class (gtk_widget_get_style_context (tb->notif_win), "notif-cal-window");
   gtk_window_set_decorated (GTK_WINDOW (tb->notif_win), FALSE);
@@ -2487,7 +3015,6 @@ build_notif_cal_window (Taskbar *tb)
   gtk_window_set_skip_pager_hint (GTK_WINDOW (tb->notif_win), TRUE);
   gtk_window_set_keep_above (GTK_WINDOW (tb->notif_win), TRUE);
   gtk_window_set_type_hint (GTK_WINDOW (tb->notif_win), GDK_WINDOW_TYPE_HINT_DIALOG);
-  gtk_window_set_default_size (GTK_WINDOW (tb->notif_win), NOTIF_WIDTH, NOTIF_HEIGHT);
 
   GdkScreen *gs = gtk_widget_get_screen (tb->notif_win);
   GdkVisual *vis = gdk_screen_get_rgba_visual (gs);
@@ -2495,44 +3022,170 @@ build_notif_cal_window (Taskbar *tb)
     gtk_widget_set_visual (tb->notif_win, vis);
   gtk_widget_set_app_paintable (tb->notif_win, TRUE);
 
-  GtkWidget *outer = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
-  gtk_style_context_add_class (gtk_widget_get_style_context (outer), "notif-cal-outer");
-  gtk_container_add (GTK_CONTAINER (tb->notif_win), outer);
+  /* Transparent outer wrapper holding two separate Win11 cards */
+  tb->notif_outer = gtk_box_new (GTK_ORIENTATION_VERTICAL, 12);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->notif_outer), "notif-cal-stack");
+  gtk_widget_set_size_request (tb->notif_outer, NOTIF_WIDTH, -1);
+  gtk_container_add (GTK_CONTAINER (tb->notif_win), tb->notif_outer);
 
-  /* Notifications header */
-  GtkWidget *hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
-  GtkWidget *title = gtk_label_new ("Notifications");
-  gtk_style_context_add_class (gtk_widget_get_style_context (title), "start-section-title");
-  GtkWidget *clear_btn = gtk_button_new_with_label ("Clear all");
-  gtk_style_context_add_class (gtk_widget_get_style_context (clear_btn), "start-pill-btn");
-  g_signal_connect (clear_btn, "clicked", G_CALLBACK (on_clear_notifs_clicked), tb);
+  /* ===== CARD 1: NOTIFICATIONS ===== */
+  GtkWidget *notif_card = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
+  gtk_style_context_add_class (gtk_widget_get_style_context (notif_card), "notif-panel-card");
 
-  GtkWidget *dnd_lbl = gtk_label_new ("DND");
-  gtk_style_context_add_class (gtk_widget_get_style_context (dnd_lbl), "start-rec-sub");
-  tb->dnd_switch = gtk_switch_new ();
-  g_signal_connect (tb->dnd_switch, "state-set", G_CALLBACK (on_dnd_toggled), tb);
+  GtkWidget *nhdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_style_context_add_class (gtk_widget_get_style_context (nhdr), "notif-panel-hdr");
 
-  gtk_box_pack_start (GTK_BOX (hdr), title, FALSE, FALSE, 0);
-  gtk_box_pack_end (GTK_BOX (hdr), clear_btn, FALSE, FALSE, 0);
-  gtk_box_pack_end (GTK_BOX (hdr), tb->dnd_switch, FALSE, FALSE, 0);
-  gtk_box_pack_end (GTK_BOX (hdr), dnd_lbl, FALSE, FALSE, 0);
-  gtk_box_pack_start (GTK_BOX (outer), hdr, FALSE, FALSE, 0);
+  GtkWidget *ntitle = gtk_label_new ("Notifications");
+  gtk_style_context_add_class (gtk_widget_get_style_context (ntitle), "notif-panel-title");
+  gtk_label_set_xalign (GTK_LABEL (ntitle), 0.0f);
 
-  /* Scrollable notification list */
-  GtkWidget *scroll = gtk_scrolled_window_new (NULL, NULL);
-  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (scroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
-  gtk_widget_set_size_request (scroll, -1, 190);
+  tb->notif_clear_btn = gtk_button_new_with_label ("Clear all");
+  gtk_button_set_relief (GTK_BUTTON (tb->notif_clear_btn), GTK_RELIEF_NONE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->notif_clear_btn), "notif-clear-btn");
+  gtk_widget_set_no_show_all (tb->notif_clear_btn, TRUE);
+  g_signal_connect (tb->notif_clear_btn, "clicked", G_CALLBACK (on_clear_notifs_clicked), tb);
+
+  tb->dnd_btn = gtk_button_new ();
+  gtk_button_set_relief (GTK_BUTTON (tb->dnd_btn), GTK_RELIEF_NONE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->dnd_btn), "notif-icon-btn");
+  GtkWidget *dnd_img = gtk_image_new_from_icon_name ("notifications-disabled-symbolic", GTK_ICON_SIZE_MENU);
+  gtk_image_set_pixel_size (GTK_IMAGE (dnd_img), 15);
+  gtk_container_add (GTK_CONTAINER (tb->dnd_btn), dnd_img);
+  g_signal_connect (tb->dnd_btn, "clicked", G_CALLBACK (on_dnd_btn_clicked), tb);
+
+  gtk_box_pack_start (GTK_BOX (nhdr), ntitle, FALSE, FALSE, 0);
+  gtk_box_pack_end (GTK_BOX (nhdr), tb->dnd_btn, FALSE, FALSE, 0);
+  gtk_box_pack_end (GTK_BOX (nhdr), tb->notif_clear_btn, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (notif_card), nhdr, FALSE, FALSE, 0);
+
+  GtkWidget *nscroll = gtk_scrolled_window_new (NULL, NULL);
+  gtk_style_context_add_class (gtk_widget_get_style_context (nscroll), "notif-scroll");
+  gtk_scrolled_window_set_policy (GTK_SCROLLED_WINDOW (nscroll), GTK_POLICY_NEVER, GTK_POLICY_AUTOMATIC);
+  gtk_scrolled_window_set_propagate_natural_height (GTK_SCROLLED_WINDOW (nscroll), TRUE);
+  gtk_scrolled_window_set_min_content_height (GTK_SCROLLED_WINDOW (nscroll), 340);
+  gtk_scrolled_window_set_max_content_height (GTK_SCROLLED_WINDOW (nscroll), 430);
+
   tb->notif_list = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
-  gtk_container_add (GTK_CONTAINER (scroll), tb->notif_list);
-  gtk_box_pack_start (GTK_BOX (outer), scroll, TRUE, TRUE, 0);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->notif_list), "notif-list-box");
+  gtk_container_add (GTK_CONTAINER (nscroll), tb->notif_list);
+  gtk_box_pack_start (GTK_BOX (notif_card), nscroll, TRUE, TRUE, 0);
 
-  /* Calendar */
-  GtkWidget *cal = gtk_calendar_new ();
-  gtk_style_context_add_class (gtk_widget_get_style_context (cal), "tb-calendar");
-  gtk_box_pack_end (GTK_BOX (outer), cal, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (tb->notif_outer), notif_card, TRUE, TRUE, 0);
+
+  /* ===== CARD 2: CLOCK + CALENDAR + FOCUS ===== */
+  GtkWidget *cal_card = gtk_box_new (GTK_ORIENTATION_VERTICAL, 0);
+  gtk_style_context_add_class (gtk_widget_get_style_context (cal_card), "cal-panel-card");
+
+  /* Top header band: Live time + date + collapse chevron */
+  GtkWidget *cal_hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
+  gtk_style_context_add_class (gtk_widget_get_style_context (cal_hdr), "cal-header-band");
+
+  GtkWidget *date_jump_btn = gtk_button_new ();
+  gtk_button_set_relief (GTK_BUTTON (date_jump_btn), GTK_RELIEF_NONE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (date_jump_btn), "cal-clock-jump-btn");
+  g_signal_connect (date_jump_btn, "clicked", G_CALLBACK (on_cal_jump_today), tb);
+
+  GtkWidget *clock_vbox = gtk_box_new (GTK_ORIENTATION_VERTICAL, 2);
+  GtkWidget *time_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+
+  tb->cal_time_lbl = gtk_label_new ("");
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->cal_time_lbl), "cal-big-time");
+  gtk_widget_set_valign (tb->cal_time_lbl, GTK_ALIGN_BASELINE);
+
+  tb->cal_ampm_lbl = gtk_label_new ("");
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->cal_ampm_lbl), "cal-ampm");
+  gtk_widget_set_valign (tb->cal_ampm_lbl, GTK_ALIGN_BASELINE);
+
+  gtk_box_pack_start (GTK_BOX (time_row), tb->cal_time_lbl, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (time_row), tb->cal_ampm_lbl, FALSE, FALSE, 0);
+
+  tb->cal_date_lbl = gtk_label_new ("");
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->cal_date_lbl), "cal-date-sub");
+  gtk_label_set_xalign (GTK_LABEL (tb->cal_date_lbl), 0.0f);
+
+  gtk_box_pack_start (GTK_BOX (clock_vbox), time_row, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (clock_vbox), tb->cal_date_lbl, FALSE, FALSE, 0);
+  gtk_container_add (GTK_CONTAINER (date_jump_btn), clock_vbox);
+
+  tb->cal_toggle_btn = gtk_button_new_from_icon_name ("pan-down-symbolic", GTK_ICON_SIZE_MENU);
+  gtk_button_set_relief (GTK_BUTTON (tb->cal_toggle_btn), GTK_RELIEF_NONE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->cal_toggle_btn), "notif-icon-btn");
+  gtk_widget_set_valign (tb->cal_toggle_btn, GTK_ALIGN_CENTER);
+  gtk_widget_set_tooltip_text (tb->cal_toggle_btn, "Show or hide calendar");
+  g_signal_connect (tb->cal_toggle_btn, "clicked", G_CALLBACK (on_cal_toggle_collapse), tb);
+
+  gtk_box_pack_start (GTK_BOX (cal_hdr), date_jump_btn, TRUE, TRUE, 0);
+  gtk_box_pack_end (GTK_BOX (cal_hdr), tb->cal_toggle_btn, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (cal_card), cal_hdr, FALSE, FALSE, 0);
+
+  /* Collapsible Calendar body */
+  tb->cal_body_box = gtk_box_new (GTK_ORIENTATION_VERTICAL, 10);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->cal_body_box), "cal-body-section");
+
+  GtkWidget *nav_row = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+  tb->cal_month_lbl = gtk_label_new ("");
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->cal_month_lbl), "cal-month-title");
+  gtk_label_set_xalign (GTK_LABEL (tb->cal_month_lbl), 0.0f);
+
+  GtkWidget *prev_btn = gtk_button_new_from_icon_name ("pan-up-symbolic", GTK_ICON_SIZE_MENU);
+  gtk_button_set_relief (GTK_BUTTON (prev_btn), GTK_RELIEF_NONE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (prev_btn), "cal-nav-btn");
+  g_signal_connect (prev_btn, "clicked", G_CALLBACK (on_cal_prev_month), tb);
+
+  GtkWidget *next_btn = gtk_button_new_from_icon_name ("pan-down-symbolic", GTK_ICON_SIZE_MENU);
+  gtk_button_set_relief (GTK_BUTTON (next_btn), GTK_RELIEF_NONE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (next_btn), "cal-nav-btn");
+  g_signal_connect (next_btn, "clicked", G_CALLBACK (on_cal_next_month), tb);
+
+  gtk_box_pack_start (GTK_BOX (nav_row), tb->cal_month_lbl, TRUE, TRUE, 0);
+  gtk_box_pack_end (GTK_BOX (nav_row), next_btn, FALSE, FALSE, 0);
+  gtk_box_pack_end (GTK_BOX (nav_row), prev_btn, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (tb->cal_body_box), nav_row, FALSE, FALSE, 0);
+
+  tb->cal_grid = gtk_grid_new ();
+  gtk_grid_set_column_homogeneous (GTK_GRID (tb->cal_grid), TRUE);
+  gtk_grid_set_row_homogeneous (GTK_GRID (tb->cal_grid), TRUE);
+  gtk_grid_set_row_spacing (GTK_GRID (tb->cal_grid), 4);
+  gtk_grid_set_column_spacing (GTK_GRID (tb->cal_grid), 2);
+  gtk_box_pack_start (GTK_BOX (tb->cal_body_box), tb->cal_grid, FALSE, FALSE, 0);
+
+  gtk_box_pack_start (GTK_BOX (cal_card), tb->cal_body_box, FALSE, FALSE, 0);
+
+  /* Focus footer band (matches Quick Settings footer) */
+  GtkWidget *focus_bar = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 10);
+  gtk_style_context_add_class (gtk_widget_get_style_context (focus_bar), "cal-focus-footer");
+
+  tb->focus_minus_btn = gtk_button_new_with_label ("−");
+  gtk_button_set_relief (GTK_BUTTON (tb->focus_minus_btn), GTK_RELIEF_NONE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->focus_minus_btn), "cal-focus-step-btn");
+  g_signal_connect (tb->focus_minus_btn, "clicked", G_CALLBACK (on_focus_minus), tb);
+
+  tb->focus_dur_lbl = gtk_label_new ("");
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->focus_dur_lbl), "cal-focus-dur");
+
+  tb->focus_plus_btn = gtk_button_new_with_label ("+");
+  gtk_button_set_relief (GTK_BUTTON (tb->focus_plus_btn), GTK_RELIEF_NONE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->focus_plus_btn), "cal-focus-step-btn");
+  g_signal_connect (tb->focus_plus_btn, "clicked", G_CALLBACK (on_focus_plus), tb);
+
+  tb->focus_start_btn = gtk_button_new_with_label ("▶  Focus");
+  gtk_button_set_relief (GTK_BUTTON (tb->focus_start_btn), GTK_RELIEF_NONE);
+  gtk_style_context_add_class (gtk_widget_get_style_context (tb->focus_start_btn), "cal-focus-start-btn");
+  g_signal_connect (tb->focus_start_btn, "clicked", G_CALLBACK (on_focus_start_toggle), tb);
+
+  gtk_box_pack_start (GTK_BOX (focus_bar), tb->focus_minus_btn, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (focus_bar), tb->focus_dur_lbl, FALSE, FALSE, 0);
+  gtk_box_pack_start (GTK_BOX (focus_bar), tb->focus_plus_btn, FALSE, FALSE, 0);
+  gtk_box_pack_end (GTK_BOX (focus_bar), tb->focus_start_btn, FALSE, FALSE, 0);
+  gtk_box_pack_end (GTK_BOX (cal_card), focus_bar, FALSE, FALSE, 0);
+
+  gtk_box_pack_start (GTK_BOX (tb->notif_outer), cal_card, FALSE, FALSE, 0);
 
   g_signal_connect (tb->notif_win, "focus-out-event", G_CALLBACK (on_popup_focus_out), tb);
   g_signal_connect (tb->notif_win, "key-press-event", G_CALLBACK (on_popup_key_press), tb);
+  g_signal_connect (tb->notif_win, "hide", G_CALLBACK (on_notif_win_hide), tb);
+
+  update_focus_ui (tb);
 }
 
 static void
@@ -2540,6 +3193,9 @@ on_clock_clicked (GtkButton *btn, gpointer user_data)
 {
   (void) btn;
   Taskbar *tb = user_data;
+  hide_stale_tooltips (tb);
+  hide_hover_preview (tb);
+
   if (tb->notif_win == NULL)
     build_notif_cal_window (tb);
 
@@ -2551,22 +3207,39 @@ on_clock_clicked (GtkButton *btn, gpointer user_data)
 
   if (tb->start_menu != NULL)
     gtk_widget_hide (tb->start_menu);
+  if (tb->kbd_win != NULL)
+    gtk_widget_hide (tb->kbd_win);
+  if (tb->task_view_win != NULL)
+    gtk_widget_hide (tb->task_view_win);
 
+  time_t now = time (NULL);
+  struct tm *tm = localtime (&now);
+  if (tm != NULL)
+    {
+      tb->cal_year = tm->tm_year + 1900;
+      tb->cal_month = tm->tm_mon + 1;
+      tb->cal_sel_year = tb->cal_year;
+      tb->cal_sel_month = tb->cal_month;
+      tb->cal_sel_day = tm->tm_mday;
+    }
+
+  refresh_dnd_state (tb);
   populate_notifications (tb);
+  update_cal_live_clock (tb);
+  rebuild_calendar_grid (tb);
+  update_focus_ui (tb);
 
-  GdkDisplay *display = gdk_display_get_default ();
-  GdkMonitor *monitor = gdk_display_get_primary_monitor (display);
-  if (monitor == NULL)
-    monitor = gdk_display_get_monitor (display, 0);
-  GdkRectangle geom;
-  gdk_monitor_get_geometry (monitor, &geom);
-
-  gint nx = geom.x + geom.width - NOTIF_WIDTH - SIDE_MARGIN;
-  gint ny = geom.y + geom.height - BAR_HEIGHT - BOTTOM_GAP - NOTIF_HEIGHT - 10;
-
-  gtk_window_move (GTK_WINDOW (tb->notif_win), nx, ny);
   gtk_widget_show_all (tb->notif_win);
+  if (tb->cal_collapsed)
+    gtk_widget_hide (tb->cal_body_box);
+  else
+    gtk_widget_show_all (tb->cal_body_box);
+
+  reposition_notif_cal_window (tb);
   gtk_window_present (GTK_WINDOW (tb->notif_win));
+
+  if (tb->cal_tick_id == 0)
+    tb->cal_tick_id = g_timeout_add_seconds (1, on_cal_clock_tick, tb);
 }
 
 /* ---------- Start Menu (Win11 layout) ---------- */

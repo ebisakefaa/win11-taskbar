@@ -86,11 +86,13 @@ window.hover-preview-window {
   color: #f3f3f3;
 }
 
-/* Windows 11-style Start Menu Flyout */
+/* Windows 11-style Start Menu Flyout (Matched to Quick Settings) */
 .start-menu-outer {
-  background-color: rgba(30, 32, 42, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background-color: rgba(11, 22, 41, 0.93);
+  background-image: linear-gradient(155deg, rgba(20, 42, 82, 0.93) 0%, rgba(11, 22, 42, 0.95) 55%, rgba(7, 14, 28, 0.96) 100%);
+  border: 1px solid rgba(110, 175, 255, 0.22);
   border-radius: 12px;
+  color: #eef4ff;
 }
 
 .start-menu-body {
@@ -98,38 +100,40 @@ window.hover-preview-window {
 }
 
 .start-search {
-  background-color: rgba(255, 255, 255, 0.10);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-bottom: 2px solid #9b87f5;
+  background-color: rgba(135, 185, 255, 0.08);
+  border: 1px solid rgba(135, 185, 255, 0.16);
+  border-bottom: 2px solid #4cc2ff;
   border-radius: 6px;
-  color: #f5f5f5;
+  color: #eef4ff;
   padding: 7px 12px;
   font-size: 13px;
   margin-bottom: 18px;
 }
 
 .start-section-title {
-  color: #ffffff;
+  color: #eef4ff;
   font-weight: 700;
   font-size: 13px;
 }
 
 .start-pill-btn {
-  background-color: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.10);
+  background-color: rgba(135, 185, 255, 0.08);
+  border: 1px solid rgba(135, 185, 255, 0.14);
   border-radius: 6px;
-  color: #f0f0f0;
+  color: #eef4ff;
   font-size: 11px;
   padding: 4px 10px;
   box-shadow: none;
+  background-image: none;
 }
 
 .start-pill-btn:hover {
-  background-color: rgba(255, 255, 255, 0.16);
+  background-color: rgba(135, 185, 255, 0.16);
 }
 
 .start-tile-btn {
   background: transparent;
+  background-image: none;
   border: none;
   border-radius: 6px;
   padding: 8px 4px;
@@ -138,17 +142,18 @@ window.hover-preview-window {
 }
 
 .start-tile-btn:hover {
-  background-color: rgba(255, 255, 255, 0.10);
+  background-color: rgba(135, 185, 255, 0.14);
 }
 
 .start-tile-label {
-  color: #f3f3f3;
+  color: #eef4ff;
   font-size: 11px;
   margin-top: 4px;
 }
 
 .start-rec-btn {
   background: transparent;
+  background-image: none;
   border: none;
   border-radius: 6px;
   padding: 6px 8px;
@@ -156,64 +161,67 @@ window.hover-preview-window {
 }
 
 .start-rec-btn:hover {
-  background-color: rgba(255, 255, 255, 0.10);
+  background-color: rgba(135, 185, 255, 0.14);
 }
 
 .start-rec-title {
-  color: #f3f3f3;
+  color: #eef4ff;
   font-size: 12px;
   font-weight: 500;
 }
 
 .start-rec-sub {
-  color: rgba(255, 255, 255, 0.60);
+  color: rgba(238, 244, 255, 0.64);
   font-size: 11px;
 }
 
 .start-app-row {
   background: transparent;
+  background-image: none;
   border: none;
   border-radius: 6px;
   padding: 6px 10px;
-  color: #f3f3f3;
+  color: #eef4ff;
   box-shadow: none;
 }
 
 .start-app-row:hover {
-  background-color: rgba(255, 255, 255, 0.10);
+  background-color: rgba(135, 185, 255, 0.14);
 }
 
 /* Footer with Profile + Single Power Button */
 .start-footer {
-  background-color: rgba(20, 22, 30, 0.72);
-  border-top: 1px solid rgba(255, 255, 255, 0.10);
+  background-color: rgba(5, 11, 22, 0.58);
+  border-top: 1px solid rgba(110, 175, 255, 0.14);
   border-radius: 0 0 12px 12px;
   padding: 12px 28px;
 }
 
 .start-user-label {
-  color: #f3f3f3;
+  color: #eef4ff;
   font-size: 12px;
   font-weight: 500;
 }
 
 .start-power-trigger {
   background: transparent;
+  background-image: none;
   border: none;
   border-radius: 6px;
   padding: 6px 10px;
-  color: #f3f3f3;
+  color: #eef4ff;
   box-shadow: none;
 }
 
 .start-power-trigger:hover {
-  background-color: rgba(255, 255, 255, 0.12);
+  background-color: rgba(135, 185, 255, 0.14);
 }
 
 popover.power-popover,
 popover.kbd-popover {
-  background-color: rgba(34, 36, 46, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  background-color: rgba(11, 22, 41, 0.96);
+  background-image: linear-gradient(155deg, rgba(20, 42, 82, 0.96) 0%, rgba(11, 22, 42, 0.97) 55%, rgba(7, 14, 28, 0.98) 100%);
+  border: 1px solid rgba(110, 175, 255, 0.22);
   border-radius: 10px;
   padding: 6px;
 }
@@ -235,50 +243,268 @@ popover.kbd-popover {
   background-color: rgba(220, 60, 60, 0.35);
 }
 
-/* Notification + Calendar Flyout */
-.notif-cal-outer {
-  background-color: rgba(28, 30, 40, 0.95);
-  border: 1px solid rgba(255, 255, 255, 0.14);
+/* Windows 11 Two-Card Notification & Calendar Flyout (Matched to Quick Settings) */
+.notif-cal-stack {
+  background-color: transparent;
+}
+
+.notif-panel-card,
+.cal-panel-card {
   border-radius: 12px;
-  padding: 14px;
+  border: 1px solid rgba(110, 175, 255, 0.22);
+  color: #eef4ff;
+  background-color: rgba(11, 22, 41, 0.93);
+  background-image: linear-gradient(155deg, rgba(20, 42, 82, 0.93) 0%, rgba(11, 22, 42, 0.95) 55%, rgba(7, 14, 28, 0.96) 100%);
+}
+
+.notif-panel-hdr {
+  padding: 16px 18px 6px 18px;
+}
+
+.notif-panel-title {
+  color: #eef4ff;
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.notif-icon-btn {
+  background-color: rgba(135, 185, 255, 0.08);
+  border: 1px solid rgba(135, 185, 255, 0.14);
+  border-radius: 6px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: #eef4ff;
+  box-shadow: none;
+  background-image: none;
+}
+
+.notif-icon-btn:hover {
+  background-color: rgba(135, 185, 255, 0.16);
+}
+
+.notif-icon-btn.active {
+  background-color: #4cc2ff;
+  border-color: #4cc2ff;
+  color: #061320;
+}
+
+.notif-clear-btn {
+  background-color: rgba(135, 185, 255, 0.08);
+  border: 1px solid rgba(135, 185, 255, 0.14);
+  border-radius: 6px;
+  color: #eef4ff;
+  font-size: 11px;
+  font-weight: 500;
+  padding: 3px 10px;
+  min-height: 26px;
+  box-shadow: none;
+  background-image: none;
+}
+
+.notif-clear-btn:hover {
+  background-color: rgba(135, 185, 255, 0.16);
+}
+
+.notif-scroll,
+.notif-scroll viewport {
+  background-color: transparent;
+  border: none;
+}
+
+.notif-list-box {
+  padding: 4px 16px 14px 16px;
 }
 
 .notif-card {
-  background-color: rgba(255, 255, 255, 0.07);
-  border: 1px solid rgba(255, 255, 255, 0.08);
+  background-color: rgba(135, 185, 255, 0.08);
+  border: 1px solid rgba(135, 185, 255, 0.14);
   border-radius: 8px;
-  padding: 8px 10px;
+  padding: 9px 12px;
 }
 
 .notif-summary {
-  color: #ffffff;
+  color: #eef4ff;
   font-size: 12px;
   font-weight: 600;
 }
 
 .notif-body {
-  color: rgba(255, 255, 255, 0.72);
+  color: rgba(238, 244, 255, 0.74);
   font-size: 11px;
 }
 
 .notif-empty {
-  color: rgba(255, 255, 255, 0.55);
-  font-size: 12px;
-  padding: 18px 0;
+  color: rgba(238, 244, 255, 0.68);
+  font-size: 13px;
+  font-weight: 500;
 }
 
-calendar.tb-calendar {
-  background-color: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: 10px;
-  color: #f3f3f3;
-  padding: 6px;
+/* Bottom Calendar Card */
+.cal-header-band {
+  padding: 14px 18px 14px 18px;
+  border-bottom: 1px solid rgba(110, 175, 255, 0.14);
+  background-color: rgba(5, 11, 22, 0.24);
+  border-radius: 12px 12px 0 0;
 }
 
-calendar.tb-calendar:selected {
-  background-color: #9b87f5;
+.cal-clock-jump-btn {
+  background: transparent;
+  background-image: none;
+  border: none;
+  padding: 0;
+  box-shadow: none;
+}
+
+.cal-big-time {
   color: #ffffff;
+  font-size: 26px;
+  font-weight: 600;
+}
+
+.cal-ampm {
+  color: rgba(238, 244, 255, 0.80);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.cal-date-sub {
+  color: rgba(238, 244, 255, 0.72);
+  font-size: 13px;
+  font-weight: 400;
+}
+
+.cal-body-section {
+  padding: 14px 16px 12px 16px;
+}
+
+.cal-month-title {
+  color: #eef4ff;
+  font-size: 14px;
+  font-weight: 600;
+  padding-left: 4px;
+}
+
+.cal-nav-btn {
+  background: transparent;
+  background-image: none;
+  border: none;
   border-radius: 6px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: rgba(238, 244, 255, 0.82);
+  box-shadow: none;
+}
+
+.cal-nav-btn:hover {
+  background-color: rgba(135, 185, 255, 0.14);
+  color: #ffffff;
+}
+
+.cal-weekday {
+  color: rgba(238, 244, 255, 0.90);
+  font-size: 12px;
+  font-weight: 600;
+  padding: 4px 0 6px 0;
+}
+
+.cal-day-btn {
+  background: transparent;
+  background-image: none;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  min-width: 34px;
+  min-height: 34px;
+  padding: 0;
+  color: #eef4ff;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: none;
+}
+
+.cal-day-btn:hover {
+  background-color: rgba(135, 185, 255, 0.16);
+}
+
+.cal-day-btn.other-month {
+  color: rgba(238, 244, 255, 0.36);
+}
+
+.cal-day-btn.selected {
+  border-color: #4cc2ff;
+  color: #ffffff;
+}
+
+.cal-day-btn.today {
+  background-color: #4cc2ff;
+  border-color: #4cc2ff;
+  color: #061320;
+  font-weight: 700;
+}
+
+.cal-day-btn.today:hover {
+  background-color: #66ccff;
+}
+
+/* Focus Footer Band */
+.cal-focus-footer {
+  min-height: 50px;
+  padding: 8px 16px;
+  background-color: rgba(5, 11, 22, 0.58);
+  border-top: 1px solid rgba(110, 175, 255, 0.14);
+  border-radius: 0 0 12px 12px;
+}
+
+.cal-focus-step-btn {
+  background-color: rgba(135, 185, 255, 0.08);
+  border: 1px solid rgba(135, 185, 255, 0.14);
+  border-radius: 6px;
+  min-width: 28px;
+  min-height: 28px;
+  padding: 0;
+  color: #eef4ff;
+  font-size: 15px;
+  font-weight: 500;
+  box-shadow: none;
+  background-image: none;
+}
+
+.cal-focus-step-btn:hover {
+  background-color: rgba(135, 185, 255, 0.16);
+}
+
+.cal-focus-step-btn:disabled {
+  opacity: 0.42;
+}
+
+.cal-focus-dur {
+  color: #eef4ff;
+  font-size: 13px;
+  min-width: 64px;
+}
+
+.cal-focus-start-btn {
+  background-color: rgba(135, 185, 255, 0.10);
+  border: 1px solid rgba(135, 185, 255, 0.16);
+  border-radius: 6px;
+  padding: 5px 14px;
+  min-height: 30px;
+  color: #eef4ff;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: none;
+  background-image: none;
+}
+
+.cal-focus-start-btn:hover {
+  background-color: rgba(135, 185, 255, 0.18);
+}
+
+.cal-focus-start-btn.active {
+  background-color: #4cc2ff;
+  border-color: #4cc2ff;
+  color: #061320;
 }
 
 .kbd-menu-outer {
@@ -426,7 +652,8 @@ calendar.tb-calendar:selected {
 }
 
 .start-app-row.selected {
-  background-color: rgba(155, 135, 245, 0.28);
+  background-color: rgba(76, 194, 255, 0.22);
+  border: 1px solid rgba(76, 194, 255, 0.36);
   border-radius: 6px;
 }
 
