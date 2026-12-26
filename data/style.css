@@ -673,33 +673,47 @@ popover.kbd-popover {
   background-color: #9b87f5;
 }
 
-/* Windows 11-style Hover Window List with Close (X) Button */
+/* Windows 11-style Hover Preview Cards & Overflow List */
 .hover-card-outer {
-  background-color: rgba(28, 30, 40, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  border-radius: 10px;
-  padding: 6px;
+  background-color: transparent;
+  border: none;
+  border-radius: 0;
+  padding: 12px 16px 18px 16px;
+}
+
+.hover-card-outer.list-mode {
+  margin: 12px 16px 18px 16px;
+  padding: 8px;
+  background-color: rgba(11, 22, 41, 0.94);
+  background-image: linear-gradient(155deg, rgba(20, 42, 82, 0.94) 0%, rgba(11, 22, 42, 0.96) 55%, rgba(7, 14, 28, 0.97) 100%);
+  border: 1px solid rgba(120, 185, 255, 0.24);
+  border-radius: 12px;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.54),
+              0 2px 6px rgba(0, 0, 0, 0.34),
+              inset 0 1px 0 rgba(190, 222, 255, 0.16);
 }
 
 .hover-win-row {
-  background-color: rgba(255, 255, 255, 0.04);
+  background-color: rgba(135, 185, 255, 0.05);
   border: 1px solid transparent;
-  border-radius: 7px;
+  border-radius: 8px;
   padding: 2px;
+  transition: background-color 140ms ease, border-color 140ms ease;
 }
 
 .hover-win-row:hover {
-  background-color: rgba(255, 255, 255, 0.10);
-  border-color: rgba(255, 255, 255, 0.12);
+  background-color: rgba(135, 185, 255, 0.14);
+  border-color: rgba(135, 185, 255, 0.22);
 }
 
 .hover-win-row.active {
-  background-color: rgba(155, 135, 245, 0.18);
-  border-color: rgba(155, 135, 245, 0.42);
+  background-color: rgba(76, 194, 255, 0.16);
+  border-color: rgba(76, 194, 255, 0.45);
 }
 
 .hover-win-main {
   background: transparent;
+  background-image: none;
   border: none;
   border-radius: 6px;
   padding: 5px 8px;
@@ -707,44 +721,60 @@ popover.kbd-popover {
 }
 
 .hover-win-title {
-  color: #f3f3f3;
+  color: #eef4ff;
   font-size: 12px;
   font-weight: 500;
 }
 
 .hover-win-close {
   background: transparent;
+  background-image: none;
   border: none;
   border-radius: 6px;
-  min-width: 26px;
-  min-height: 26px;
-  padding: 0 6px;
-  color: rgba(255, 255, 255, 0.78);
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 5px;
+  color: rgba(238, 244, 255, 0.68);
   font-size: 15px;
-  font-weight: 700;
+  font-weight: 600;
   box-shadow: none;
+  transition: background-color 120ms ease, color 120ms ease;
 }
 
 .hover-win-close:hover {
-  background-color: rgba(232, 17, 35, 0.88);
+  background-color: rgba(232, 17, 35, 0.92);
   color: #ffffff;
 }
 
-/* Windows 11-style Horizontal Live Thumbnail Preview Cards */
+.hover-win-close:active {
+  background-color: rgba(196, 16, 30, 0.96);
+  color: #ffffff;
+}
+
+/* Floating Frosted Glass Thumbnail Cards */
 .hover-thumb-card {
-  background-color: rgba(44, 46, 56, 0.72);
-  border: 1px solid rgba(255, 255, 255, 0.10);
-  border-radius: 10px;
-  padding: 8px;
+  background-color: rgba(11, 22, 41, 0.93);
+  background-image: linear-gradient(155deg, rgba(22, 46, 88, 0.94) 0%, rgba(12, 23, 44, 0.95) 55%, rgba(7, 15, 30, 0.97) 100%);
+  border: 1px solid rgba(120, 185, 255, 0.24);
+  border-radius: 12px;
+  padding: 10px 10px 10px 10px;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.56),
+              0 2px 6px rgba(0, 0, 0, 0.36),
+              inset 0 1px 0 rgba(190, 222, 255, 0.16);
+  transition: background-color 150ms ease, border-color 150ms ease;
 }
 
 .hover-thumb-card:hover {
-  background-color: rgba(255, 255, 255, 0.11);
-  border-color: rgba(255, 255, 255, 0.22);
+  background-image: linear-gradient(155deg, rgba(28, 56, 106, 0.96) 0%, rgba(15, 29, 54, 0.97) 55%, rgba(9, 19, 38, 0.98) 100%);
+  border-color: rgba(135, 200, 255, 0.44);
 }
 
 .hover-thumb-card.active {
-  border-color: rgba(155, 135, 245, 0.52);
+  border-color: rgba(76, 194, 255, 0.62);
+}
+
+.hover-thumb-card.active:hover {
+  border-color: rgba(102, 208, 255, 0.85);
 }
 
 .hover-thumb-hdr {
@@ -753,23 +783,25 @@ popover.kbd-popover {
 
 .hover-thumb-title-btn {
   background: transparent;
+  background-image: none;
   border: none;
-  border-radius: 5px;
+  border-radius: 6px;
   padding: 2px 4px;
   min-height: 24px;
   box-shadow: none;
 }
 
 .hover-thumb-title {
-  color: #f3f3f3;
-  font-size: 13px;
-  font-weight: 500;
+  color: #eef4ff;
+  font-size: 12.5px;
+  font-weight: 600;
 }
 
 .hover-thumb-btn {
   background: transparent;
+  background-image: none;
   border: none;
-  border-radius: 6px;
+  border-radius: 8px;
   padding: 0;
   box-shadow: none;
 }

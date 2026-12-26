@@ -12,8 +12,8 @@
 #include <cairo/cairo-xlib.h>
 #include <X11/extensions/Xcomposite.h>
 
-#define THUMB_W         280
-#define THUMB_H         164
+#define THUMB_W         268
+#define THUMB_H         156
 #define HOVER_MAX_CARDS 5
 #define TV_THUMB_W      320
 #define TV_THUMB_H      196
@@ -97,6 +97,13 @@ typedef struct {
   gpointer    hover_group;     /* AppGroup* currently shown */
   guint       hover_show_id;
   guint       hover_hide_id;
+  guint       hover_anim_id;
+  gint64      hover_anim_start;
+  gint        hover_start_x;
+  gint        hover_start_y;
+  gint        hover_target_x;
+  gint        hover_target_y;
+  gboolean    hover_anim_fade;
   gboolean    syncing_search;
 } Taskbar;
 
@@ -925,6 +932,42 @@ any_other_flyout_visible (Taskbar *tb)
   return FALSE;
 }
 
+static gboolean
+on_hover_anim_tick (gpointer user_data)
+{
+  Taskbar *tb = user_data;
+  if (tb == NULL || tb->hover_win == NULL || !gtk_widget_get_visible (tb->hover_win))
+    {
+      if (tb != NULL)
+        tb->hover_anim_id = 0;
+      return G_SOURCE_REMOVE;
+    }
+
+  gdouble dur_us = tb->hover_anim_fade ? 150000.0 : 130000.0;
+  gdouble elapsed = (gdouble) (g_get_monotonic_time () - tb->hover_anim_start);
+  gdouble t = CLAMP (elapsed / dur_us, 0.0, 1.0);
+  gdouble inv = 1.0 - t;
+  gdouble ease = 1.0 - (inv * inv * inv);
+
+  gdouble dx = (gdouble) (tb->hover_target_x - tb->hover_start_x) * ease;
+  gdouble dy = (gdouble) (tb->hover_target_y - tb->hover_start_y) * ease;
+  gint x = tb->hover_start_x + (gint) (dx >= 0.0 ? dx + 0.5 : dx - 0.5);
+  gint y = tb->hover_start_y + (gint) (dy >= 0.0 ? dy + 0.5 : dy - 0.5);
+  gtk_window_move (GTK_WINDOW (tb->hover_win), x, y);
+
+  if (tb->hover_anim_fade)
+    gtk_widget_set_opacity (tb->hover_win, ease);
+
+  if (t >= 1.0)
+    {
+      gtk_window_move (GTK_WINDOW (tb->hover_win), tb->hover_target_x, tb->hover_target_y);
+      gtk_widget_set_opacity (tb->hover_win, 1.0);
+      tb->hover_anim_id = 0;
+      return G_SOURCE_REMOVE;
+    }
+  return G_SOURCE_CONTINUE;
+}
+
 static void
 hide_hover_preview (Taskbar *tb)
 {
@@ -940,9 +983,17 @@ hide_hover_preview (Taskbar *tb)
       g_source_remove (tb->hover_hide_id);
       tb->hover_hide_id = 0;
     }
+  if (tb->hover_anim_id != 0)
+    {
+      g_source_remove (tb->hover_anim_id);
+      tb->hover_anim_id = 0;
+    }
   tb->hover_group = NULL;
   if (tb->hover_win != NULL)
-    gtk_widget_hide (tb->hover_win);
+    {
+      gtk_widget_hide (tb->hover_win);
+      gtk_widget_set_opacity (tb->hover_win, 1.0);
+    }
 }
 
 static gboolean
@@ -958,6 +1009,9 @@ on_hover_poll_check (gpointer user_data)
       hide_hover_preview (tb);
       return G_SOURCE_REMOVE;
     }
+
+  if (tb->hover_anim_id != 0)
+    return G_SOURCE_CONTINUE;
 
   GdkDisplay *display = gtk_widget_get_display (tb->window);
   GdkSeat *seat = display != NULL ? gdk_display_get_default_seat (display) : NULL;
@@ -1242,7 +1296,7 @@ capture_live_window_surface (Taskbar *tb, WnckWindow *win, gint out_w, gint out_
   gint sf = get_taskbar_scale (tb);
   gint pw = out_w * sf;
   gint ph = out_h * sf;
-  double rad = 7.0 * (double) sf;
+  double rad = 8.0 * (double) sf;
 
   double sx = (double) pw / (double) src_w;
   double sy = (double) ph / (double) src_h;
@@ -1263,17 +1317,29 @@ capture_live_window_surface (Taskbar *tb, WnckWindow *win, gint out_w, gint out_
   cairo_rounded_rect (cr, 0.0, 0.0, (double) pw, (double) ph, rad);
   cairo_clip (cr);
 
-  cairo_set_source_rgba (cr, 0.09, 0.10, 0.13, 1.0);
+  cairo_set_source_rgba (cr, 0.04, 0.08, 0.16, 0.72);
   cairo_paint (cr);
 
-  cairo_set_source_surface (cr, scaled, (double) ox, (double) oy);
-  cairo_paint (cr);
+  if (ox > 0 || oy > 0)
+    {
+      cairo_save (cr);
+      cairo_rounded_rect (cr, (double) ox, (double) oy, (double) draw_w, (double) draw_h, 6.0 * (double) sf);
+      cairo_clip (cr);
+      cairo_set_source_surface (cr, scaled, (double) ox, (double) oy);
+      cairo_paint (cr);
+      cairo_restore (cr);
+    }
+  else
+    {
+      cairo_set_source_surface (cr, scaled, 0.0, 0.0);
+      cairo_paint (cr);
+    }
   cairo_surface_destroy (scaled);
 
-  sharpen_opaque_surface (dst_surf, 32);
+  sharpen_opaque_surface (dst_surf, 36);
 
   cairo_rounded_rect (cr, 0.5 * sf, 0.5 * sf, (double) pw - (double) sf, (double) ph - (double) sf, rad);
-  cairo_set_source_rgba (cr, 1.0, 1.0, 1.0, 0.12);
+  cairo_set_source_rgba (cr, 0.75, 0.87, 1.0, 0.18);
   cairo_set_line_width (cr, (double) sf);
   cairo_stroke (cr);
   cairo_destroy (cr);
@@ -1434,14 +1500,25 @@ show_hover_preview (Taskbar *tb, AppGroup *grp)
     return;
 
   ensure_hover_window (tb);
+  gboolean was_visible = gtk_widget_get_visible (tb->hover_win);
+  gint prev_x = 0, prev_y = 0;
+  if (was_visible)
+    gtk_window_get_position (GTK_WINDOW (tb->hover_win), &prev_x, &prev_y);
+
   tb->hover_group = grp;
 
   gtk_container_foreach (GTK_CONTAINER (tb->hover_box), destroy_child_widget, NULL);
 
   gboolean use_cards = (grp->windows->len <= HOVER_MAX_CARDS);
+  GtkStyleContext *octx = gtk_widget_get_style_context (tb->hover_box);
+  if (use_cards)
+    gtk_style_context_remove_class (octx, "list-mode");
+  else
+    gtk_style_context_add_class (octx, "list-mode");
+
   gtk_orientable_set_orientation (GTK_ORIENTABLE (tb->hover_box),
                                   use_cards ? GTK_ORIENTATION_HORIZONTAL : GTK_ORIENTATION_VERTICAL);
-  gtk_box_set_spacing (GTK_BOX (tb->hover_box), use_cards ? 8 : 4);
+  gtk_box_set_spacing (GTK_BOX (tb->hover_box), use_cards ? 10 : 4);
 
   WnckWindow *active = wnck_screen_get_active_window (tb->screen);
 
@@ -1453,14 +1530,14 @@ show_hover_preview (Taskbar *tb, AppGroup *grp)
 
       if (use_cards)
         {
-          GtkWidget *card = gtk_box_new (GTK_ORIENTATION_VERTICAL, 6);
+          GtkWidget *card = gtk_box_new (GTK_ORIENTATION_VERTICAL, 8);
           GtkStyleContext *cctx = gtk_widget_get_style_context (card);
           gtk_style_context_add_class (cctx, "hover-thumb-card");
           if (win == active)
             gtk_style_context_add_class (cctx, "active");
 
           /* Top row: [icon + title]  [x] */
-          GtkWidget *hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 4);
+          GtkWidget *hdr = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
           gtk_style_context_add_class (gtk_widget_get_style_context (hdr), "hover-thumb-hdr");
 
           GtkWidget *title_btn = gtk_button_new ();
@@ -1468,11 +1545,11 @@ show_hover_preview (Taskbar *tb, AppGroup *grp)
           gtk_style_context_add_class (gtk_widget_get_style_context (title_btn), "hover-thumb-title-btn");
           gtk_widget_set_hexpand (title_btn, TRUE);
 
-          GtkWidget *tbox = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 6);
+          GtkWidget *tbox = gtk_box_new (GTK_ORIENTATION_HORIZONTAL, 8);
           GdkPixbuf *mini = wnck_window_get_mini_icon (win);
           if (mini != NULL)
             {
-              GdkPixbuf *sc = gdk_pixbuf_scale_simple (mini, 16, 16, GDK_INTERP_BILINEAR);
+              GdkPixbuf *sc = gdk_pixbuf_scale_simple (mini, 16, 16, GDK_INTERP_HYPER);
               if (sc != NULL)
                 {
                   gtk_box_pack_start (GTK_BOX (tbox), gtk_image_new_from_pixbuf (sc), FALSE, FALSE, 0);
@@ -1483,7 +1560,7 @@ show_hover_preview (Taskbar *tb, AppGroup *grp)
           GtkWidget *lbl = gtk_label_new (safe_title);
           gtk_style_context_add_class (gtk_widget_get_style_context (lbl), "hover-thumb-title");
           gtk_label_set_ellipsize (GTK_LABEL (lbl), PANGO_ELLIPSIZE_END);
-          gtk_label_set_max_width_chars (GTK_LABEL (lbl), 26);
+          gtk_label_set_max_width_chars (GTK_LABEL (lbl), 24);
           gtk_label_set_xalign (GTK_LABEL (lbl), 0.0f);
           gtk_box_pack_start (GTK_BOX (tbox), lbl, TRUE, TRUE, 0);
           gtk_container_add (GTK_CONTAINER (title_btn), tbox);
@@ -1575,7 +1652,7 @@ show_hover_preview (Taskbar *tb, AppGroup *grp)
 
   GtkRequisition nat;
   gtk_widget_get_preferred_size (tb->hover_box, NULL, &nat);
-  gint pop_w = use_cards ? MAX (nat.width, THUMB_W + 24) : MAX (nat.width, 260);
+  gint pop_w = use_cards ? MAX (nat.width, THUMB_W + 52) : MAX (nat.width, 284);
   gint pop_h = nat.height;
   gtk_window_resize (GTK_WINDOW (tb->hover_win), pop_w, pop_h);
 
@@ -1595,18 +1672,53 @@ show_hover_preview (Taskbar *tb, AppGroup *grp)
         gdk_monitor_get_geometry (mon, &mgeom);
     }
 
+  /* Account for transparent 16px L/R and 18px bottom drop-shadow padding */
   gint pop_x = wx + bx + (balloc.width / 2) - (pop_w / 2);
-  if (pop_x < mgeom.x + 8)
-    pop_x = mgeom.x + 8;
-  if (pop_x + pop_w > mgeom.x + mgeom.width - 8)
-    pop_x = mgeom.x + mgeom.width - pop_w - 8;
+  if (pop_x < mgeom.x - 8)
+    pop_x = mgeom.x - 8;
+  if (pop_x + pop_w > mgeom.x + mgeom.width + 8)
+    pop_x = mgeom.x + mgeom.width - pop_w + 8;
 
-  gint pop_y = wy - pop_h - 8;
-  if (pop_y < mgeom.y + 8)
-    pop_y = mgeom.y + 8;
+  gint pop_y = wy - pop_h + 10;
+  if (pop_y < mgeom.y - 4)
+    pop_y = mgeom.y - 4;
 
-  gtk_window_move (GTK_WINDOW (tb->hover_win), pop_x, pop_y);
-  gtk_widget_show (tb->hover_win);
+  if (tb->hover_anim_id != 0)
+    {
+      g_source_remove (tb->hover_anim_id);
+      tb->hover_anim_id = 0;
+    }
+
+  tb->hover_target_x = pop_x;
+  tb->hover_target_y = pop_y;
+  tb->hover_anim_start = g_get_monotonic_time ();
+
+  if (!was_visible)
+    {
+      tb->hover_start_x = pop_x;
+      tb->hover_start_y = pop_y + 10;
+      tb->hover_anim_fade = TRUE;
+      gtk_widget_set_opacity (tb->hover_win, 0.0);
+      gtk_window_move (GTK_WINDOW (tb->hover_win), tb->hover_start_x, tb->hover_start_y);
+      gtk_widget_show (tb->hover_win);
+      tb->hover_anim_id = g_timeout_add (16, on_hover_anim_tick, tb);
+    }
+  else if (prev_x != pop_x || prev_y != pop_y)
+    {
+      tb->hover_start_x = prev_x;
+      tb->hover_start_y = prev_y;
+      tb->hover_anim_fade = FALSE;
+      gtk_widget_set_opacity (tb->hover_win, 1.0);
+      gtk_window_move (GTK_WINDOW (tb->hover_win), prev_x, prev_y);
+      gtk_widget_show (tb->hover_win);
+      tb->hover_anim_id = g_timeout_add (16, on_hover_anim_tick, tb);
+    }
+  else
+    {
+      gtk_widget_set_opacity (tb->hover_win, 1.0);
+      gtk_window_move (GTK_WINDOW (tb->hover_win), pop_x, pop_y);
+      gtk_widget_show (tb->hover_win);
+    }
 
   if (tb->hover_hide_id == 0)
     tb->hover_hide_id = g_timeout_add (200, on_hover_poll_check, tb);
