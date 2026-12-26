@@ -229,20 +229,38 @@ guess_desktop_id_for_window (WnckWindow *win)
   gchar *matched = NULL;
 
   GList *apps = g_app_info_get_all ();
-  /* Pass 1: exact StartupWMClass match (handles all current & future Chrome profiles) */
-  for (GList *l = apps; l != NULL; l = l->next)
+  /* Pass 1a: exact StartupWMClass match against instance name (cls) first
+   * so per-profile Chrome windows never get shadowed by google-chrome.desktop */
+  if (cls != NULL)
     {
-      GAppInfo *info = G_APP_INFO (l->data);
-      if (!G_IS_DESKTOP_APP_INFO (info))
-        continue;
-      const gchar *wm = g_desktop_app_info_get_startup_wm_class (G_DESKTOP_APP_INFO (info));
-      if (wm == NULL || wm[0] == '\0')
-        continue;
-      if ((cls && g_ascii_strcasecmp (cls, wm) == 0) ||
-          (grp && g_ascii_strcasecmp (grp, wm) == 0))
+      for (GList *l = apps; l != NULL; l = l->next)
         {
-          matched = g_strdup (g_app_info_get_id (info));
-          break;
+          GAppInfo *info = G_APP_INFO (l->data);
+          if (!G_IS_DESKTOP_APP_INFO (info))
+            continue;
+          const gchar *wm = g_desktop_app_info_get_startup_wm_class (G_DESKTOP_APP_INFO (info));
+          if (wm != NULL && wm[0] != '\0' && g_ascii_strcasecmp (cls, wm) == 0)
+            {
+              matched = g_strdup (g_app_info_get_id (info));
+              break;
+            }
+        }
+    }
+
+  /* Pass 1b: exact StartupWMClass match against class group name (grp) */
+  if (matched == NULL && grp != NULL)
+    {
+      for (GList *l = apps; l != NULL; l = l->next)
+        {
+          GAppInfo *info = G_APP_INFO (l->data);
+          if (!G_IS_DESKTOP_APP_INFO (info))
+            continue;
+          const gchar *wm = g_desktop_app_info_get_startup_wm_class (G_DESKTOP_APP_INFO (info));
+          if (wm != NULL && wm[0] != '\0' && g_ascii_strcasecmp (grp, wm) == 0)
+            {
+              matched = g_strdup (g_app_info_get_id (info));
+              break;
+            }
         }
     }
 
@@ -4824,7 +4842,7 @@ static void
 load_css (void)
 {
   GtkCssProvider *provider = gtk_css_provider_new ();
-  gchar *path = g_build_filename (g_get_home_dir (), "projects/win11-taskbar/data/style.css", NULL);
+  gchar *path = g_build_filename (g_get_home_dir (), ".local/share/win11-taskbar/style.css", NULL);
   gtk_css_provider_load_from_path (provider, path, NULL);
   gtk_style_context_add_provider_for_screen (
       gdk_screen_get_default (),
@@ -4978,6 +4996,7 @@ main (int argc, char **argv)
   attach_tooltip_guard_recursive (tb->bar, tb);
 
   gtk_widget_show_all (tb->window);
+  sync_pinned_visibility (tb);
   g_unix_signal_add (SIGUSR1, on_sigusr1_toggle_start, tb);
   gtk_main ();
   return 0;
